@@ -5,6 +5,9 @@ namespace SimplyShare.Models;
 /// </summary>
 public sealed record TransferRequest
 {
+    /// <summary>현재 실행 중인 장치의 QUIC 인증서 SHA-256 지문</summary>
+    public string CertificateHash { get; init; } = string.Empty;
+
     /// <summary>전송 타입</summary>
     public required TransferType Type { get; init; }
 
@@ -14,11 +17,14 @@ public sealed record TransferRequest
     /// <summary>전송자 장치 ID</summary>
     public required string SenderDeviceId { get; init; }
 
-    /// <summary>전송자 TCP 전송 포트</summary>
+    /// <summary>전송자 QUIC 전송 포트</summary>
     public int SenderPort { get; init; }
 
     /// <summary>텍스트 내용 (텍스트 전송 시)</summary>
     public string? TextContent { get; init; }
+
+    /// <summary>원격 제어를 마치고 돌아올 때 경계에서의 상대 위치입니다.</summary>
+    public ushort? BoundaryPosition { get; init; }
 
     /// <summary>파일 정보 목록 (파일 전송 시)</summary>
     public IReadOnlyList<FileTransferInfo> Files { get; init; } = [];
@@ -34,9 +40,9 @@ public enum TransferType
     Text = 0,
     File = 1,
     Files = 2,
-    /// <summary>앱 업데이트 요청 (서버가 자신의 EXE를 전송)</summary>
+    /// <summary>앱 업데이트 요청 (서명된 전체 배포본)</summary>
     AppUpdate = 3,
-    /// <summary>TCP Ping — 상대방에게 자신의 존재를 알림 (UDP 단방향 실패 대비)</summary>
+    /// <summary>QUIC Ping — 상대방에게 자신의 존재를 알림 (UDP 단방향 실패 대비)</summary>
     Ping = 4,
 
     /// <summary>1:1 연결 설정 동기화 (ChatConnection 전용)</summary>

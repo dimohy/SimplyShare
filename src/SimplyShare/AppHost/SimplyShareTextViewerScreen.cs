@@ -9,7 +9,8 @@ internal sealed class SimplyShareTextViewerScreen(string text, Action close) : U
 
     public override void Render(UiImmediateContext ui)
     {
-        ui.EnableRootViewportContentLayout(contentPadding: 0f);
+        SimplyShareTheme.Begin(ui);
+        ui.PushFontSize(SimplyShareTheme.FontSize);
         var canvas = ui.BeginWindowCanvas(SimplyShareTheme.WindowBackground(ui));
         var draw = ui.GetWindowDrawList();
         var contentWidth = MathF.Max(1f, canvas.Width - (Margin * 2f));
@@ -52,5 +53,6 @@ internal sealed class SimplyShareTextViewerScreen(string text, Action close) : U
         }
 
         ui.EndWindowCanvas();
+        ui.PopFontSize();
     }
 }

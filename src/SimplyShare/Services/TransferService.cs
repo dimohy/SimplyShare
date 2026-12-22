@@ -10,6 +10,10 @@ public sealed class TransferService : ITransferService, IDisposable
 {
     private readonly TransferServer _server;
     private readonly TransferClient _client;
+    private int _sending;
+
+    /// <inheritdoc/>
+    public bool Transferring => _server.Transferring || Volatile.Read(ref _sending) > 0;
 
     public event Func<TransferRequest, Task<bool>>? TransferRequested;
     public event Action<TransferProgress>? ProgressChanged;
@@ -20,7 +24,7 @@ public sealed class TransferService : ITransferService, IDisposable
     /// <summary>파일 수신 완료 이벤트 (발신자 닉네임, 발신자 DeviceId, 파일 경로 목록)</summary>
     public event Action<string, string, IReadOnlyList<string>>? FilesReceived;
 
-    /// <summary>TCP 연결로 인한 피어 발견 이벤트 (UDP 단방향 실패 대비)</summary>
+    /// <summary>QUIC 연결로 인한 피어 발견 이벤트 (UDP 단방향 실패 대비)</summary>
     public event Action<DeviceInfo>? PeerConnected;
 
     /// <summary>Ping으로 지속 채팅 연결 수립됨 이벤트 (수신 측)</summary>
@@ -50,8 +54,12 @@ public sealed class TransferService : ITransferService, IDisposable
     public Task SendTextAsync(DeviceInfo target, string text, CancellationToken cancellationToken = default)
         => _client.SendTextAsync(target, text, cancellationToken);
 
-    public Task SendFilesAsync(DeviceInfo target, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
-        => _client.SendFilesAsync(target, paths, cancellationToken);
+    public async Task SendFilesAsync(DeviceInfo target, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _sending);
+        try { await _client.SendFilesAsync(target, paths, cancellationToken); }
+        finally { Interlocked.Decrement(ref _sending); }
+    }
 
     public Task<string?> RequestUpdateAsync(DeviceInfo source, CancellationToken cancellationToken = default)
         => _client.RequestUpdateAsync(source, cancellationToken);

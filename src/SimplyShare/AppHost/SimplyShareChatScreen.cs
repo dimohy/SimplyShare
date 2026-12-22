@@ -1,13 +1,19 @@
 using Duxel.Core;
 using SimplyShare.Models;
 using System.Text;
+using static SimplyShare.AppHost.SimplyShareTheme;
 
 namespace SimplyShare.AppHost;
 
-internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string> openTextViewer) : UiScreen
+internal sealed class SimplyShareChatScreen(DeviceSession state, Action<string> openTextViewer, Func<nint>? owner = null) : UiScreen
 {
-    private static readonly string[] BoundarySideNames = ["오른쪽", "왼쪽", "상단", "하단"];
     private const string MessagesChildId = "chat-messages";
+    private readonly UiTextScrollState _scroll = new();
+    private string _previousText = "";
+    private float _previousWidth, _composerHeight;
+    private const int VisibleLines = 6;
+    private static float LineHeight => UiFluentType200.LineHeight;
+    private static float MaxInputHeight => ComposerSize.Height + LineHeight * (VisibleLines - 1);
     private int _knownMessageCount;
     private bool _wasAtMessageBottom = true;
     private bool _scrollToMessageBottom = true;
@@ -15,158 +21,88 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
 
     public override void Render(UiImmediateContext ui)
     {
-        state.DrainUiActions();
-        ui.EnableRootViewportContentLayout(contentPadding: 0f);
+        lock (state.Sync)
+        {
+            Begin(ui);
+            ui.PushFontSize(FontSize);
+            var canvas = ui.BeginWindowCanvas(WindowBackground(ui));
+            var draw = ui.GetWindowDrawList();
+            const float header = 56, inset = 12;
+            var inputHeight = GetComposerInputHeight(state.InputText, canvas.Width);
+            var inputY = canvas.Y + canvas.Height - inputHeight - inset;
+            var footer = new UiRect(canvas.X, inputY - 30, canvas.Width, inputHeight + 42);
+            var top = new UiRect(canvas.X, canvas.Y, canvas.Width, header);
+            var content = new UiRect(canvas.X + 4, top.Y + header + 6, canvas.Width - 8, footer.Y - top.Y - header - 12);
 
-        var canvas = ui.BeginWindowCanvas(SimplyShareTheme.WindowBackground(ui));
-        var draw = ui.GetWindowDrawList();
-        const float headerHeight = 52f;
-        const float helperHeight = 23f;
-        var composerInputHeight = GetComposerInputHeight(state.InputText);
-        var footerHeight = composerInputHeight + 16f;
-        var headerRect = new UiRect(canvas.X, canvas.Y, canvas.Width, headerHeight);
-        var helperRect = new UiRect(canvas.X, canvas.Y + canvas.Height - footerHeight - helperHeight, canvas.Width, helperHeight);
-        var footerRect = new UiRect(canvas.X, canvas.Y + canvas.Height - footerHeight, canvas.Width, footerHeight);
-        var messageRect = new UiRect(
-            canvas.X + 4f,
-            headerRect.Y + headerRect.Height,
-            MathF.Max(1f, canvas.Width - 8f),
-            MathF.Max(1f, helperRect.Y - (headerRect.Y + headerRect.Height)));
+            draw.AddRectFilled(top, Surface(ui), ui.WhiteTextureId);
+            draw.AddRectFilled(footer, Surface(ui), ui.WhiteTextureId);
+            DrawHorizontalLine(draw, top.Y + header - 1, top.X, top.Width, Border(ui), ui.WhiteTextureId);
+            DrawHorizontalLine(draw, footer.Y, footer.X, footer.Width, Border(ui), ui.WhiteTextureId);
+            Device(ui, new(top.X + inset, top.Y + 11, 34, 34), state.IsChatConnected);
+            var peerWidth = top.Width - 214;
+            Label(ui, new(top.X + 56, top.Y + 8, peerWidth, 21),
+                Shorten(ui, state.TargetDevice.Nickname, peerWidth - 6, 14), TextPrimary(ui), 14, bold: true);
+            Label(ui, new(top.X + 56, top.Y + 29, peerWidth, 17), state.TargetDevice.IpAddress, TextSecondary(ui), 11);
+            Label(ui, new(top.X + top.Width - 148, top.Y, 132, header),
+                state.IsChatConnected ? "QUIC  ·  직접 연결" : Shorten(ui, state.StatusMessage, 130, 11),
+                TextSecondary(ui), 11, UiItemHorizontalAlign.Right);
 
-        draw.AddRectFilled(headerRect, SimplyShareTheme.Surface(ui), ui.WhiteTextureId, headerRect);
-        DrawHorizontalLine(draw, headerRect.Y + headerRect.Height - 1f, headerRect.X, headerRect.Width, SimplyShareTheme.Border(ui), ui.WhiteTextureId);
-        draw.AddRectFilled(helperRect, SimplyShareTheme.Surface(ui), ui.WhiteTextureId, helperRect);
-        DrawHorizontalLine(draw, helperRect.Y, helperRect.X, helperRect.Width, SimplyShareTheme.Border(ui), ui.WhiteTextureId);
-        draw.AddRectFilled(footerRect, SimplyShareTheme.WindowBackground(ui), ui.WhiteTextureId, footerRect);
-        DrawHorizontalLine(draw, footerRect.Y, footerRect.X, footerRect.Width, SimplyShareTheme.Border(ui), ui.WhiteTextureId);
+            if (state.Messages.Count == 0)
+            {
+                var mid = content.Y + MathF.Round(content.Height / 2);
+                Icon(ui, new(content.X, mid - 36, content.Width, 36), Symbol.Chat, Accent, 30);
+                Label(ui, new(content.X, mid + 6, content.Width, 22), "첫 메시지를 보내 보세요.", TextSecondary(ui), 12, UiItemHorizontalAlign.Center);
+            }
+            else RenderMessages(ui, content);
 
-        RenderHeader(ui, draw, headerRect);
-        RenderMessages(ui, messageRect);
-        ui.DrawTextAligned(helperRect, "파일/폴더를 창에 놓아 전송 · Ctrl+Enter로 전송", SimplyShareTheme.TextSecondary(ui), UiItemHorizontalAlign.Center, UiItemVerticalAlign.Center, 10f);
-        RenderComposer(ui, footerRect);
-
-        ui.EndWindowCanvas();
-        state.EnsureConnected();
+            Label(ui, new(footer.X + inset, footer.Y, canvas.Width - 168, 30),
+                state.TransferLabel ?? "파일이나 폴더를 이 창에 끌어다 놓으세요.", TextSecondary(ui), 11);
+            Label(ui, new(footer.X + canvas.Width - 140, footer.Y, 128, 30),
+                "Ctrl + Enter로 전송", TextSecondary(ui), 11, UiItemHorizontalAlign.Right);
+            RenderComposer(ui, new(footer.X + inset, inputY, footer.Width - inset * 2, inputHeight));
+            ui.EndWindowCanvas();
+            ui.PopFontSize();
+        }
     }
 
-    private void RenderHeader(UiImmediateContext ui, UiDrawListBuilder draw, UiRect rect)
+    private readonly struct ComposerSize : IUiTextareaSize
     {
-        var dotColor = state.TargetDevice.IsOnline ? SimplyShareTheme.StatusOnline : SimplyShareTheme.StatusOffline;
-        draw.AddCircleFilled(new UiVector2(rect.X + 17f, rect.Y + 25f), 5f, dotColor, ui.WhiteTextureId);
-        ui.PushDirectTextFontPaths(SimplyShareTheme.SemiBoldPrimaryFontPath, SimplyShareTheme.SemiBoldSecondaryFontPath);
-        ui.DrawTextAligned(new UiRect(rect.X + 30f, rect.Y + 8f, 134f, 18f), state.TargetDevice.Nickname, SimplyShareTheme.TextPrimary(ui), fontSize: 14f);
-        ui.PopDirectTextFontPaths();
-        ui.DrawTextAligned(new UiRect(rect.X + 30f, rect.Y + 29f, 86f, 14f), state.TargetDevice.IpAddress, SimplyShareTheme.TextSecondary(ui), fontSize: 10f);
-
-        var boundaryIndex = state.BoundarySide switch
-        {
-            BoundarySide.Right => 0,
-            BoundarySide.Left => 1,
-            BoundarySide.Top => 2,
-            BoundarySide.Bottom => 3,
-            _ => 0,
-        };
-
-        var inputX = rect.X + rect.Width - 65f;
-        var clipboardX = inputX - 100f;
-        var boundaryX = clipboardX - 87f;
-        var inputModeWidth = MathF.Max(1f, boundaryX - (rect.X + 112f) - 8f);
-        if (!string.IsNullOrWhiteSpace(state.InputModeLabel))
-        {
-            ui.DrawTextAligned(
-                new UiRect(rect.X + 112f, rect.Y + 28f, inputModeWidth, 14f),
-                state.InputModeLabel,
-                SimplyShareTheme.TextSecondary(ui),
-                UiItemHorizontalAlign.Right,
-                UiItemVerticalAlign.Center,
-                9f);
-        }
-
-        ui.PushFontSize(13f);
-        ui.PushStyleVarY(UiStyleVar.FramePadding, 4f);
-        var controlHeight = ui.GetFrameHeight();
-        var controlY = rect.Y + MathF.Round((rect.Height - controlHeight) * 0.5f);
-
-        ui.SetCursorScreenPos(new UiVector2(boundaryX, controlY));
-        ui.SetNextItemWidth(82f);
-        ui.BeginDisabled(!state.IsBoundarySideEditable);
-        if (ui.Combo(ref boundaryIndex, BoundarySideNames, 4, "chat-boundary"))
-        {
-            state.SetBoundarySide(boundaryIndex switch
-            {
-                1 => BoundarySide.Left,
-                2 => BoundarySide.Top,
-                3 => BoundarySide.Bottom,
-                _ => BoundarySide.Right,
-            });
-        }
-        ui.EndDisabled();
-
-        var clipboardEnabled = state.IsClipboardSharingEnabled;
-        ui.SetCursorScreenPos(new UiVector2(clipboardX, controlY));
-        ui.BeginDisabled(!state.IsChatConnected);
-        if (ui.Checkbox("클립보드", ref clipboardEnabled))
-        {
-            state.SetClipboardSharingEnabled(clipboardEnabled);
-        }
-        ui.EndDisabled();
-
-        var inputEnabled = state.IsInputSharingEnabled;
-        ui.SetCursorScreenPos(new UiVector2(inputX, controlY));
-        ui.BeginDisabled(!state.IsChatConnected);
-        if (ui.Checkbox("입력", ref inputEnabled))
-        {
-            state.SetInputSharingEnabled(inputEnabled);
-        }
-        ui.EndDisabled();
-
-        ui.PopStyleVar();
-        ui.PopFontSize();
+        public static float Height => 40;
+        public static float HorizontalPadding => 9;
+        public static float VerticalPadding => 9;
+        public static UiControlTypographyScope BeginText(UiControlContext context)
+            => context.BeginTypography<UiRegularTypeface, UiFluentType200>();
     }
 
     private void RenderComposer(UiImmediateContext ui, UiRect rect)
     {
-        const float horizontalPadding = 8f;
-        const float controlGap = 6f;
-        const float attachWidth = 40f;
-        const float sendWidth = 64f;
-        const float buttonHeight = 40f;
-        var inputHeight = MathF.Max(40f, rect.Height - 16f);
-        var inputY = rect.Y + MathF.Round((rect.Height - inputHeight) * 0.5f);
-        var buttonY = rect.Y + MathF.Round((rect.Height - buttonHeight) * 0.5f);
-        var rightAreaWidth = attachWidth + sendWidth + (controlGap * 2f);
-        var inputWidth = MathF.Max(120f, rect.Width - rightAreaWidth - (horizontalPadding * 2f));
-        ui.SetCursorScreenPos(new UiVector2(rect.X + horizontalPadding, inputY));
-        ui.SetNextItemWidth(inputWidth);
-        ui.InputTextMultiline("##chat-input", ref state.InputText, 4_096, inputHeight);
+        const float button = 36, send = 76, gap = 6;
+        var inputWidth = rect.Width - button - send - 2 * gap;
+        var buttonY = rect.Y + MathF.Round((rect.Height - button) * .5f);
+        ui.SetCursorScreenPos(new(rect.X, rect.Y));
+        ui.InputTextMultiline<UiFluentMultilineInputBehavior, UiFluentTextareaPresentation<ComposerSize, UiFluentOutlineInput>>(
+            "##chat-input", ref state.InputText, 4_096, new UiMultilineInputOptions { Placeholder = "메시지 입력", ScrollState = _scroll }, inputWidth, rect.Height);
+        if (_scroll.MaximumOffset > 0 && _composerHeight < MaxInputHeight)
+        {
+            // The editor measures visual lines after shaping and wrapping, including IME preedit.
+            var overflow = MathF.Ceiling(_scroll.MaximumOffset) + 1;
+            _composerHeight = Math.Min(MaxInputHeight, _composerHeight + overflow);
+            state.Refresh();
+        }
         ui.SetItemDefaultFocus();
-        var inputFocused = ui.IsItemFocused();
-
-        if (inputFocused && ui.Shortcut(UiKey.Enter, KeyModifiers.Ctrl))
+        var shortcut = ui.IsItemFocused() && ui.Shortcut(UiKey.Enter, KeyModifiers.Ctrl);
+        if (Command(ui, new(rect.X + inputWidth + gap, buttonY, button, button), "파일 첨부", Symbol.Attach, Tone.Subtle, iconOnly: true))
         {
-            state.BeginSendText();
-        }
-
-        var attachRect = new UiRect(rect.X + rect.Width - sendWidth - attachWidth - controlGap - horizontalPadding, buttonY, attachWidth, buttonHeight);
-        ui.SetCursorScreenPos(new UiVector2(attachRect.X, attachRect.Y));
-        var attachPressed = ui.InvisibleButton("chat-attach", new UiVector2(attachRect.Width, attachRect.Height));
-        var attachHovered = ui.IsItemHovered();
-        var attachActive = ui.IsItemActive();
-        if (attachPressed)
-        {
-            var selectedFiles = NativeFileDialog.PickFiles("전송할 파일 선택");
-            if (selectedFiles.Count > 0)
+            try
             {
-                state.BeginSendFiles(selectedFiles);
+                var files = NativeFileDialog.PickFiles("전송할 파일 선택", owner?.Invoke() ?? 0);
+                if (files.Count > 0) state.BeginSendFiles(files);
             }
+            catch (System.ComponentModel.Win32Exception ex) { state.FileDialogFailed(ex); }
         }
-        DrawAttachButton(ui, attachRect, attachHovered, attachActive, enabled: true);
-
-        ui.SetCursorScreenPos(new UiVector2(rect.X + rect.Width - sendWidth - horizontalPadding, buttonY));
-        if (ui.Button("전송", new UiVector2(sendWidth, buttonHeight)))
-        {
-            state.BeginSendText();
-        }
+        var enabled = !string.IsNullOrWhiteSpace(state.InputText) && state.IsChatConnected;
+        if (Command(ui, new(rect.X + rect.Width - send, buttonY, send, button), "전송", Symbol.Send, Tone.Primary, enabled)
+            || (enabled && shortcut)) state.BeginSendText();
     }
 
     private void RenderMessages(UiImmediateContext ui, UiRect messageRect)
@@ -197,7 +133,7 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
             if (message.Type is ChatMessageType.System)
             {
                 var systemRect = new UiRect(contentOrigin.X + 28f, start.Y + 5f, MathF.Max(1f, contentWidth - 56f), 16f);
-                ui.DrawTextAligned(systemRect, message.Text ?? string.Empty, SimplyShareTheme.TextSecondary(ui), UiItemHorizontalAlign.Center, UiItemVerticalAlign.Center, 10f);
+                ui.DrawTextAligned(systemRect, message.Text ?? string.Empty, SimplyShareTheme.TextSecondary(ui), UiItemHorizontalAlign.Center, UiItemVerticalAlign.InkCenter, 10f);
                 ui.SetCursorScreenPos(new UiVector2(contentOrigin.X, start.Y + 28f));
                 continue;
             }
@@ -224,11 +160,8 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
                 }
 
                 DrawMessageBubble(draw, bubbleRect, GetBubbleColor(ui, message), message.Direction, ui.WhiteTextureId, messageRect);
-                ui.DrawTextAligned(
-                    new UiRect(bubbleRect.X + bubblePadX, bubbleRect.Y + bubblePadY, bubbleRect.Width - (bubblePadX * 2f), bubbleRect.Height - (bubblePadY * 2f)),
-                    wrapped.Text,
-                    SimplyShareTheme.TextPrimary(ui),
-                    fontSize: 13f);
+                Label(ui, new(bubbleRect.X + bubblePadX, bubbleRect.Y, bubbleRect.Width - bubblePadX * 2, bubbleRect.Height),
+                    wrapped.Text, TextPrimary(ui), 13);
                 DrawTimestamp(ui, message, bubbleRect);
                 ui.SetCursorScreenPos(new UiVector2(contentOrigin.X, bubbleRect.Y + bubbleRect.Height + 17f));
                 continue;
@@ -249,8 +182,8 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
             }
 
             DrawMessageBubble(draw, fileRect, GetBubbleColor(ui, message), message.Direction, ui.WhiteTextureId, messageRect);
-            DrawPaperclip(draw, new UiVector2(fileRect.X + 21f, fileRect.Y + 22f), SimplyShareTheme.TextPrimary(ui), 1.7f);
-            var fileName = FitTextToWidth(ui, message.FileName ?? string.Empty, MathF.Max(1f, fileRect.Width - 50f), 12f);
+            Icon(ui, new(fileRect.X + 8, fileRect.Y, 26, fileRect.Height), Symbol.Document, Accent, 20);
+            var fileName = Shorten(ui, message.FileName ?? string.Empty, MathF.Max(1f, fileRect.Width - 50f), 12f, file:true);
             ui.PushDirectTextFontPaths(SimplyShareTheme.SemiBoldPrimaryFontPath, SimplyShareTheme.SemiBoldSecondaryFontPath);
             ui.DrawTextAligned(new UiRect(fileRect.X + 40f, fileRect.Y + 7f, fileRect.Width - 50f, 18f), fileName, SimplyShareTheme.TextPrimary(ui), fontSize: 12f);
             ui.PopDirectTextFontPaths();
@@ -304,7 +237,14 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
         var timestampRect = message.Direction is ChatDirection.Sent
             ? new UiRect(bubbleRect.X + bubbleRect.Width - 44f, bubbleRect.Y + bubbleRect.Height + 1f, 40f, 12f)
             : new UiRect(bubbleRect.X + 4f, bubbleRect.Y + bubbleRect.Height + 1f, 40f, 12f);
-        ui.DrawTextAligned(timestampRect, message.Timestamp.ToString("HH:mm"), SimplyShareTheme.TextSecondary(ui), fontSize: 9f);
+        var label = message.Status switch
+        {
+            ChatMessageStatus.Failed => "전송 실패",
+            ChatMessageStatus.Cancelled => "전송 취소",
+            ChatMessageStatus.Sending => "전송 중",
+            _ => message.Timestamp.ToString("HH:mm")
+        };
+        Label(ui, timestampRect, label, message.Status == ChatMessageStatus.Failed ? Danger : TextSecondary(ui), 10f);
     }
 
     private static WrappedText WrapText(UiImmediateContext ui, string text, float maxWidth, int maxLines)
@@ -380,65 +320,14 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
 
     private readonly record struct WrappedText(string Text, int LineCount, float Width);
 
-    private static float GetComposerInputHeight(string text)
+    private float GetComposerInputHeight(string text, float width)
     {
-        var lineCount = 1;
-        foreach (var character in text)
-        {
-            if (character == '\n')
-            {
-                lineCount++;
-            }
-        }
-
-        return Math.Clamp((lineCount * 18f) + 16f, 40f, 100f);
-    }
-
-    private static string FitTextToWidth(UiImmediateContext ui, string text, float maxWidth, float fontSize)
-    {
-        if (ui.CalcTextSize(text, fontSize).X <= maxWidth)
-        {
-            return text;
-        }
-
-        var length = text.Length;
-        while (length > 0 && ui.CalcTextSize($"{text[..length]}…", fontSize).X > maxWidth)
-        {
-            length--;
-        }
-
-        return length > 0 ? $"{text[..length]}…" : "…";
-    }
-
-    private static void DrawAttachButton(
-        UiImmediateContext ui,
-        UiRect rect,
-        bool hovered,
-        bool active,
-        bool enabled)
-    {
-        var draw = ui.GetWindowDrawList();
-        if (hovered || active)
-        {
-            var background = active
-                ? ui.GetColorU32(UiStyleColor.ButtonActive)
-                : ui.GetColorU32(UiStyleColor.ButtonHovered);
-            DrawRoundedRectFilled(draw, rect, background, rect.Width * 0.5f, ui.WhiteTextureId, rect);
-        }
-
-        var iconColor = enabled
-            ? SimplyShareTheme.TextPrimary(ui)
-            : SimplyShareTheme.TextSecondary(ui);
-        DrawPaperclip(draw, new UiVector2(rect.X + (rect.Width * 0.5f), rect.Y + (rect.Height * 0.5f)), iconColor, 1.8f);
-    }
-
-    private static void DrawPaperclip(UiDrawListBuilder draw, UiVector2 center, UiColor color, float thickness)
-    {
-        draw.AddLine(new UiVector2(center.X - 6f, center.Y + 4f), new UiVector2(center.X + 4f, center.Y - 6f), color, thickness);
-        draw.AddLine(new UiVector2(center.X - 2f, center.Y + 7f), new UiVector2(center.X + 7f, center.Y - 2f), color, thickness);
-        draw.AddLine(new UiVector2(center.X - 6f, center.Y + 4f), new UiVector2(center.X - 2f, center.Y + 7f), color, thickness);
-        draw.AddLine(new UiVector2(center.X + 4f, center.Y - 6f), new UiVector2(center.X + 7f, center.Y - 2f), color, thickness);
-        draw.AddLine(new UiVector2(center.X - 3f, center.Y + 2f), new UiVector2(center.X + 2f, center.Y - 3f), color, thickness);
+        if (width != _previousWidth || text.Length < _previousText.Length || text.Length == 0)
+            _composerHeight = 0;
+        _previousWidth = width;
+        _previousText = text;
+        var natural = ComposerSize.Height + LineHeight * text.AsSpan().Count('\n');
+        return _composerHeight = Math.Min(MaxInputHeight, Math.Max(natural, _composerHeight));
     }
 
     private static void DrawMessageBubble(
@@ -450,57 +339,12 @@ internal sealed class SimplyShareChatScreen(ChatWindowState state, Action<string
         UiRect clipRect)
     {
         const float radius = 10f;
-        DrawRoundedRectFilled(draw, rect, color, radius, textureId, clipRect);
+        draw.AddRectFilledRounded(rect, color, textureId, radius, clipRect);
 
         var squareCorner = direction is ChatDirection.Sent
             ? new UiRect(rect.X + rect.Width - radius, rect.Y + rect.Height - radius, radius, radius)
             : new UiRect(rect.X, rect.Y + rect.Height - radius, radius, radius);
         draw.AddRectFilled(squareCorner, color, textureId, clipRect);
-    }
-
-    private static void DrawRoundedRectFilled(
-        UiDrawListBuilder draw,
-        UiRect rect,
-        UiColor color,
-        float radius,
-        UiTextureId textureId,
-        UiRect clipRect)
-    {
-        var resolvedRadius = MathF.Min(radius, MathF.Min(rect.Width, rect.Height) * 0.5f);
-        if (resolvedRadius <= 0f)
-        {
-            draw.AddRectFilled(rect, color, textureId, clipRect);
-            return;
-        }
-
-        draw.AddRectFilled(
-            new UiRect(rect.X + resolvedRadius, rect.Y, rect.Width - (resolvedRadius * 2f), rect.Height),
-            color,
-            textureId,
-            clipRect);
-        draw.AddRectFilled(
-            new UiRect(rect.X, rect.Y + resolvedRadius, rect.Width, rect.Height - (resolvedRadius * 2f)),
-            color,
-            textureId,
-            clipRect);
-        draw.AddCircleFilled(new UiVector2(rect.X + resolvedRadius, rect.Y + resolvedRadius), resolvedRadius, color, textureId, clipRect, 12);
-        draw.AddCircleFilled(new UiVector2(rect.X + rect.Width - resolvedRadius, rect.Y + resolvedRadius), resolvedRadius, color, textureId, clipRect, 12);
-        draw.AddCircleFilled(new UiVector2(rect.X + resolvedRadius, rect.Y + rect.Height - resolvedRadius), resolvedRadius, color, textureId, clipRect, 12);
-        draw.AddCircleFilled(new UiVector2(rect.X + rect.Width - resolvedRadius, rect.Y + rect.Height - resolvedRadius), resolvedRadius, color, textureId, clipRect, 12);
-    }
-
-    private static string FormatFileSize(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB"];
-        double size = bytes;
-        var unitIndex = 0;
-        while (size >= 1024d && unitIndex < units.Length - 1)
-        {
-            size /= 1024d;
-            unitIndex++;
-        }
-
-        return unitIndex == 0 ? $"{size:0} {units[unitIndex]}" : $"{size:0.##} {units[unitIndex]}";
     }
 
     private static void DrawHorizontalLine(UiDrawListBuilder draw, float y, float x, float width, UiColor color, UiTextureId textureId)

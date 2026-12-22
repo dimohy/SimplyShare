@@ -22,6 +22,6 @@ public interface IDiscoveryService
     /// <summary>Discovery 중지 (Goodbye 발송)</summary>
     Task StopAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>TCP 연결로 발견된 장치를 수동 등록 (UDP 단방향 실패 대비)</summary>
+    /// <summary>QUIC 연결로 발견된 장치를 수동 등록 (UDP 단방향 실패 대비)</summary>
     void AddOrUpdateDevice(DeviceInfo device);
 }

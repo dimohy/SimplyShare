@@ -1,116 +1,116 @@
 #!/usr/bin/env pwsh
-# SimplyShare - Release 게시 스크립트
+#Requires -Version 7.4
+[CmdletBinding()]
+param(
+    [ValidateSet('All', 'Build', 'Package')][string] $Stage = 'All',
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')][string] $Work,
+    [string] $ArtifactsTool = (Join-Path (Split-Path -Parent $PSScriptRoot) 'Duxel\scripts\WorkArtifacts.ps1')
+)
 
 $ErrorActionPreference = 'Stop'
-$projectRoot = $PSScriptRoot
-$csproj = Join-Path $projectRoot 'src\SimplyShare\SimplyShare.csproj'
-$outputDir = Join-Path $projectRoot 'publish'
+Set-StrictMode -Version Latest
+$project = $PSScriptRoot
+$csproj = Join-Path $project 'src\SimplyShare\SimplyShare.csproj'
+$sign = Join-Path $project 'SignRelease.cs'
+$releaseStage = 'win-x64'
+$packageStage = 'package'
+[xml]$source = Get-Content -LiteralPath $csproj -Raw
+$version = [version]$source.Project.PropertyGroup.Version
+if ($version.Build -lt 0 -or $version.Revision -ge 0) { throw 'Version에 세 자리 버전을 지정하세요.' }
+$label = if ($version.Build) { "v$version" } else { "v$($version.Major).$($version.Minor)" }
+$zipName = "SimplyShare-$label-win-x64.zip"
+if (!$Work) {
+    if ($Stage -eq 'Package') { throw '빌드에 사용한 -Work 이름을 지정하세요.' }
+    $Work = "simplyshare-$(Get-Date -Format yyyyMMdd-HHmmss)"
+}
+if (!(Test-Path -LiteralPath $ArtifactsTool -PathType Leaf)) {
+    throw 'WorkArtifacts.ps1 위치를 -ArtifactsTool로 지정하거나 README의 dotnet 배포 명령을 사용하세요.'
+}
 
-function Bump-ThirdVersionNumber([string]$projectFile) {
-    if (-not (Test-Path $projectFile)) {
-        throw "csproj not found: $projectFile"
+# Keep the last three releases. Only retire complete, verified release-only work created by this script.
+function Reserve-SimplyShareReleaseSlot {
+    $retained = 3
+    $builds = @(Get-ChildItem -Path 'artifacts/*/*/win-x64/files/SimplyShare.exe','publish/SimplyShare.exe' -File -ErrorAction SilentlyContinue)
+    $archives = @(Get-ChildItem -Path 'artifacts/*/*/package/files/SimplyShare*.zip','artifacts/distribution/SimplyShare*.zip','publish/SimplyShare*.zip' -File -ErrorAction SilentlyContinue)
+    $need = [Math]::Max($builds.Count + [int]($Stage -ne 'Package'), $archives.Count + 1) - $retained
+    if ($need -le 0) { return }
+
+    $owned = @(Get-ChildItem -LiteralPath 'artifacts/complete' -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^simplyshare-[0-9]{8}-[0-9]{6}$' -and $_.Name -ne $Work } |
+        Sort-Object Name)
+    foreach ($folder in $owned) {
+        $id = $folder.Name
+        if ($need -le 0) { break }
+        $stages = @(Get-ChildItem -LiteralPath $folder.FullName -Force | Sort-Object Name)
+        if ($stages.Count -ne 2 -or $stages[0].Name -ne $packageStage -or $stages[1].Name -ne $releaseStage) { continue }
+        $dir = & $ArtifactsTool Resolve -ProjectRoot $project -Work $id -Stage $releaseStage
+        $zips = & $ArtifactsTool Resolve -ProjectRoot $project -Work $id -Stage $packageStage
+        if (@(Get-ChildItem -LiteralPath $zips -Filter 'SimplyShare*.zip' -File).Count -ne 1) { continue }
+        $binary = Join-Path $dir 'SimplyShare.exe'
+        if (Get-Process -Name SimplyShare -ErrorAction SilentlyContinue | Where-Object Path -EQ $binary) { continue }
+        $null = dotnet run --file $sign -- verify $dir
+        if ($LASTEXITCODE -ne 0) { throw "기존 배포본 서명을 확인할 수 없습니다. $id" }
+        $receipt = Join-Path $project "docs/$id-retirement.json"
+        $null = & $ArtifactsTool Retire -ProjectRoot $project -Work $id -WorkFinished -ReferencesClosed -Receipt $receipt
+        $need--
     }
+    if ($need -gt 0) { throw '보관 중인 배포본이 3개입니다. 사용 중이거나 소유권을 확인할 수 없는 파일은 보존했습니다.' }
+}
 
-    $content = Get-Content -Path $projectFile -Raw -Encoding UTF8
-    $m = [regex]::Match($content, '(?s)(<Version>)([^<]+)(</Version>)')
-    if (-not $m.Success) {
-        throw "<Version> tag not found in: $projectFile"
+Push-Location -LiteralPath $project
+try {
+    Write-Host "SimplyShare $label   $Work   $Stage"
+    # Check the requested targets before reserving space or retiring an older release.
+    $planned = switch ($Stage) {
+        'Build' { $releaseStage }
+        'Package' { $packageStage }
+        'All' { $releaseStage; $packageStage }
     }
-
-    $current = $m.Groups[2].Value.Trim()
-    $parts = $current.Split('.', [System.StringSplitOptions]::RemoveEmptyEntries)
-    if ($parts.Count -lt 3) {
-        throw "Version must have at least 3 parts (x.y.z). Current: '$current'"
+    foreach ($name in $planned) {
+        foreach ($state in 'active', 'complete') {
+            $target = Join-Path $project "artifacts/$state/$Work/$name"
+            if (Test-Path -LiteralPath $target) { throw "기존 배포 단계를 보존합니다. $Work/$name" }
+        }
     }
-
-    [int]$major = 0
-    [int]$minor = 0
-    [int]$patch = 0
-
-    if (-not [int]::TryParse($parts[0], [ref]$major)) { throw "Invalid major version: '$($parts[0])'" }
-    if (-not [int]::TryParse($parts[1], [ref]$minor)) { throw "Invalid minor version: '$($parts[1])'" }
-    if (-not [int]::TryParse($parts[2], [ref]$patch)) { throw "Invalid patch version: '$($parts[2])'" }
-
-    $patch++
-
-    $new = if ($parts.Count -ge 4) {
-        # 4파트 버전이라도 '세번째 숫자'를 올리고 나머지는 보존
-        "$major.$minor.$patch.$($parts[3])"
+    if ($Stage -ne 'Package') {
+        dotnet run --file $sign -- check
+        if ($LASTEXITCODE -ne 0) { throw '서명 키와 공개 키를 확인해 주세요.' }
     } else {
-        "$major.$minor.$patch"
+        $null = & $ArtifactsTool Resolve -ProjectRoot $project -Work $Work -Stage $releaseStage
     }
-
-    $updated = [regex]::Replace(
-        $content,
-        '(?s)(<Version>)([^<]+)(</Version>)',
-        "`${1}$new`${3}",
-        1)
-
-    Set-Content -Path $projectFile -Value $updated -Encoding UTF8
-    return [pscustomobject]@{ Old = $current; New = $new }
-}
-
-function Remove-PublishDirectory([string]$dir) {
-    if (-not (Test-Path $dir)) {
-        return
+    Reserve-SimplyShareReleaseSlot
+    if ($Stage -ne 'Package') {
+        $build = & $ArtifactsTool Begin -ProjectRoot $project -Work $Work -Stage $releaseStage
+        dotnet publish $csproj -c Release -r win-x64 --disable-build-servers --warnaserror -o $build
+        if ($LASTEXITCODE -ne 0) { throw 'Native AOT 빌드에 실패했습니다.' }
+        $exe = Get-Item -LiteralPath (Join-Path $build 'SimplyShare.exe')
+        if ($exe.VersionInfo.FileVersion -ne "$version.0") { throw '실행 파일 버전이 프로젝트 버전과 다릅니다.' }
+        dotnet run --file $sign -- sign $build
+        if ($LASTEXITCODE -ne 0) { throw '배포본에 서명하지 못했습니다.' }
+        $verify = {
+            param($dir)
+            $test = dotnet run --file $sign -- verify $dir
+            return ($LASTEXITCODE -eq 0 -and $test -like "PASS signature v$version /*")
+        }.GetNewClosure()
+        $null = & $ArtifactsTool Complete -ProjectRoot $project -Work $Work -Stage $releaseStage -Check $verify
     }
-
-    Write-Host '기존 publish 폴더 제거...' -ForegroundColor Yellow
-
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
-        try {
-            Remove-Item -Path $dir -Recurse -Force -ErrorAction Stop
-            return
-        }
-        catch {
-            $msg = $_.Exception.Message
-            Write-Host "publish 폴더 제거 실패(시도 $attempt/3): $msg" -ForegroundColor Yellow
-
-            # publish\SimplyShare.exe가 실행 중이면 해당 프로세스만 종료 후 재시도
-            try {
-                $procs = Get-CimInstance Win32_Process -Filter "Name='SimplyShare.exe'" -ErrorAction SilentlyContinue
-                foreach ($p in $procs) {
-                    if ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        Write-Host "실행 중인 publish 앱 종료: pid=$($p.ProcessId)" -ForegroundColor Yellow
-                        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-                    }
-                }
-            }
-            catch {
-                # 프로세스 경로 조회 실패 등은 여기서 삼키고, 다음 제거 시도로 판단
-            }
-
-            Start-Sleep -Milliseconds 500
-        }
+    $release = & $ArtifactsTool Resolve -ProjectRoot $project -Work $Work -Stage $releaseStage
+    $result = dotnet run --file $sign -- verify $release
+    if ($LASTEXITCODE -ne 0 -or $result -notlike "PASS signature v$version /*") { throw '배포본 서명이나 버전이 일치하지 않습니다.' }
+    Write-Host "$result   $release"
+    if ($Stage -ne 'Build') {
+        $out = & $ArtifactsTool Begin -ProjectRoot $project -Work $Work -Stage $packageStage
+        dotnet run --file $sign -- package $release (Join-Path $out $zipName)
+        if ($LASTEXITCODE -ne 0) { throw '배포 ZIP을 만들지 못했습니다.' }
+        $verify = {
+            param($dir)
+            $test = dotnet run --file $sign -- check-zip $release (Join-Path $dir $zipName)
+            return ($LASTEXITCODE -eq 0 -and $test -like "PASS ZIP v$version /*")
+        }.GetNewClosure()
+        $null = & $ArtifactsTool Complete -ProjectRoot $project -Work $Work -Stage $packageStage -Check $verify
+        $out = & $ArtifactsTool Resolve -ProjectRoot $project -Work $Work -Stage $packageStage
+        Get-FileHash -LiteralPath (Join-Path $out $zipName) -Algorithm SHA256 | Format-List
     }
-
-    throw "publish 폴더를 제거할 수 없습니다. 실행 중인 SimplyShare를 모두 종료한 뒤 다시 시도해 주세요: $dir"
-}
-
-Write-Host '=== SimplyShare Release 게시 ===' -ForegroundColor Cyan
-
-# 기존 publish 폴더 정리 (성공해야만 버전 증가)
-Remove-PublishDirectory -dir $outputDir
-
-# 버전 자동 증가 (x.y.z의 z를 +1)
-$bumped = Bump-ThirdVersionNumber -projectFile $csproj
-Write-Host "버전 업데이트: $($bumped.Old) -> $($bumped.New)" -ForegroundColor Green
-
-# Release 게시
-Write-Host '게시 중...' -ForegroundColor Yellow
-dotnet publish $csproj -c Release -o $outputDir
-
-if ($LASTEXITCODE -eq 0) {
-    $exe = Get-ChildItem -Path $outputDir -Filter '*.exe' | Select-Object -First 1
-
-    Write-Host ''
-    Write-Host '게시 완료!' -ForegroundColor Green
-    Write-Host "  경로: $outputDir" -ForegroundColor White
-    if ($exe) {
-        $sizeMB = [math]::Round($exe.Length / 1MB, 1)
-        Write-Host "  파일: $($exe.Name) ($sizeMB MB)" -ForegroundColor White
-    }
-} else {
-    Write-Host '게시 실패!' -ForegroundColor Red
-    exit 1
+} finally {
+    Pop-Location
 }

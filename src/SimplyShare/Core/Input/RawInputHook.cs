@@ -24,16 +24,17 @@ public sealed class RawInputHook : IDisposable
     public event Action<int>? KeyDown;
     public event Action<int>? KeyUp;
 
-    public void Start()
+    /// <summary>화면 제어 중에는 긴급 해제 단축키에 필요한 키보드만 등록합니다.</summary>
+    public void Start(bool keyboardOnly = false)
     {
         if (_started)
             return;
 
         _started = true;
 
-        var ready = new ManualResetEventSlim(false);
+        using var ready = new ManualResetEventSlim(false);
 
-        _messageThread = new Thread(() => MessageThreadProc(ready))
+        _messageThread = new Thread(() => MessageThreadProc(ready, keyboardOnly))
         {
             IsBackground = true,
             Name = "RawInputHook"
@@ -42,6 +43,11 @@ public sealed class RawInputHook : IDisposable
         _messageThread.Start();
 
         ready.Wait();
+        if (_hwnd == 0)
+        {
+            Stop();
+            throw new InvalidOperationException("로컬 입력 장치를 등록할 수 없습니다.");
+        }
     }
 
     public void Stop()
@@ -63,7 +69,7 @@ public sealed class RawInputHook : IDisposable
         ReleaseRawInputBuffer();
     }
 
-    private void MessageThreadProc(ManualResetEventSlim ready)
+    private void MessageThreadProc(ManualResetEventSlim ready, bool keyboardOnly)
     {
         _wndProcDelegate = WndProc;
 
@@ -91,11 +97,19 @@ public sealed class RawInputHook : IDisposable
         if (_hwnd == 0)
         {
             AppLogger.Log("RawInput", $"CreateWindowEx 실패: {Marshal.GetLastWin32Error()}");
+            UnregisterClass(wndClass.lpszClassName, wndClass.hInstance);
             ready.Set();
             return;
         }
 
-        RegisterDevices(_hwnd);
+        if (!RegisterDevices(_hwnd, keyboardOnly))
+        {
+            DestroyWindow(_hwnd);
+            UnregisterClass(wndClass.lpszClassName, wndClass.hInstance);
+            _hwnd = 0;
+            ready.Set();
+            return;
+        }
         ready.Set();
 
         while (GetMessage(out var msg, 0, 0, 0) > 0)
@@ -241,7 +255,7 @@ public sealed class RawInputHook : IDisposable
             KeyDown?.Invoke(vk);
     }
 
-    private static void RegisterDevices(nint hwnd)
+    private static bool RegisterDevices(nint hwnd, bool keyboardOnly)
     {
         var devices = new[]
         {
@@ -261,10 +275,13 @@ public sealed class RawInputHook : IDisposable
             }
         };
 
+        if (keyboardOnly) devices = [devices[1]];
         if (!RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
         {
             AppLogger.Log("RawInput", $"RegisterRawInputDevices 실패: {Marshal.GetLastWin32Error()}");
+            return false;
         }
+        return true;
     }
 
     public void Dispose() => Stop();

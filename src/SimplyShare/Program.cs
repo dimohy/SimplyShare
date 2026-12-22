@@ -8,6 +8,8 @@ using SimplyShare.Core.Clipboard;
 using SimplyShare.Core.Discovery;
 using SimplyShare.Services;
 
+if (await SimplyShare.Core.AutoUpdater.RunWorkerAsync(args, CancellationToken.None)) return;
+
 var appIconData = LoadEmbeddedIcon("app.ico");
 
 var services = new ServiceCollection();
@@ -16,11 +18,18 @@ ConfigureServices(services);
 using var serviceProvider = services.BuildServiceProvider();
 var controller = serviceProvider.GetRequiredService<SimplyShareController>();
 controller.IconData = appIconData;
+controller.StartupArguments = args;
 
 await controller.InitializeAsync();
 
 try
 {
+    if (controller.CandidateFailed)
+    {
+        // Notify the installer by exiting before a non-functional replacement window is shown.
+        Environment.ExitCode = 1;
+        return;
+    }
     if (!await controller.ShowInitialSetupAsync())
     {
         return;
@@ -28,17 +37,18 @@ try
 
     DuxelWindowsApp.Run(new DuxelAppOptions
     {
+        Design = SimplyShareTheme.Design,
         Window = new DuxelWindowOptions
         {
             Title = "SimplyShare",
-            Width = 340,
-            Height = 480,
+            Width = 360,
+            Height = 520,
             MinWidth = 340,
             MinHeight = 480,
             VSync = true,
-            Resizable = false,
+            Resizable = true,
             ShowMinimizeButton = true,
-            ShowMaximizeButton = false,
+            ShowMaximizeButton = true,
             CenterOnScreen = true,
             IconData = appIconData,
             WindowCreated = controller.AttachMainWindowHandle,
@@ -67,18 +77,8 @@ try
                 ],
             },
         },
-        Renderer = new DuxelRendererOptions
-        {
-            Profile = DuxelPerformanceProfile.Display,
-            MsaaSamples = 0,
-            FontLinearSampling = false,
-        },
-        Font = new DuxelFontOptions
-        {
-            FontSize = 16,
-            FastStartup = true,
-            StartupGlyphs = SimplyShareGlyphCatalog.All,
-        },
+        Renderer = SimplyShareTheme.CompactRenderer,
+        Font = SimplyShareTheme.CompactFont,
         Frame = new DuxelFrameOptions
         {
             EnableIdleFrameSkip = true,

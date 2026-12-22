@@ -3,7 +3,7 @@ using System.IO;
 namespace SimplyShare.Core;
 
 /// <summary>
-/// 간단한 파일 로거 (Release에서도 동작)
+/// 오류를 파일에 기록합니다. 일반 동작은 디버그 빌드에서만 기록합니다.
 /// %LOCALAPPDATA%/SimplyShare/logs/ 에 기록
 /// </summary>
 public static class AppLogger
@@ -17,11 +17,11 @@ public static class AppLogger
 
     private static readonly object Lock = new();
 
-    static AppLogger()
-    {
-        Directory.CreateDirectory(LogDir);
-    }
+    /// <summary>디버그 빌드에서만 일반 진단을 출력합니다.</summary>
+    [System.Diagnostics.Conditional("DEBUG")]
+    internal static void Trace(string tag, string message) => Log(tag, message);
 
+    /// <summary>오류를 기록합니다. 로그 경로 오류가 실행을 중단시키지 않게 합니다.</summary>
     public static void Log(string tag, string message)
     {
         var line = $"[{DateTime.Now:HH:mm:ss.fff}] [{tag}] {message}";
@@ -30,11 +30,13 @@ public static class AppLogger
         {
             try
             {
+                System.Diagnostics.Debug.WriteLine(line);
+                Directory.CreateDirectory(LogDir);
                 File.AppendAllText(LogFile, line + Environment.NewLine);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // 로깅 실패는 무시
+                System.Diagnostics.Debug.WriteLine(ex.Message);
             }
         }
     }

@@ -1,6 +1,6 @@
 using System.IO;
 using System.Net;
-using System.Net.Sockets;
+using System.Net.Quic;
 using System.Text;
 using System.Text.Json;
 using SimplyShare.Core.Crypto;
@@ -9,11 +9,14 @@ using SimplyShare.Models;
 namespace SimplyShare.Core.Transfer;
 
 /// <summary>
-/// TCP 기반 전송 클라이언트 (전송 측)
+/// QUIC 기반 전송 클라이언트 (전송 측)
 /// </summary>
 public sealed class TransferClient
 {
     private readonly Services.ISettingsService _settingsService;
+
+    internal string InstallDirectory { get; init; } = AppContext.BaseDirectory;
+    internal Version InstalledVersion { get; init; } = AppVersion.Current;
 
     /// <summary>진행률 변경 이벤트</summary>
     public event Action<TransferProgress>? ProgressChanged;
@@ -24,7 +27,7 @@ public sealed class TransferClient
     }
 
     /// <summary>
-    /// 대상 장치에 TCP Ping 전송 — 자신의 존재를 알림 (UDP 단방향 실패 대비)
+    /// 대상 장치에 QUIC Ping 전송 — 자신의 존재를 알림 (UDP 단방향 실패 대비)
     /// </summary>
     public async Task SendPingAsync(DeviceInfo target, CancellationToken cancellationToken = default)
     {
@@ -33,13 +36,14 @@ public sealed class TransferClient
             Type = TransferType.Ping,
             SenderNickname = _settingsService.Settings.Nickname,
             SenderDeviceId = _settingsService.Settings.DeviceId,
-            SenderPort = _settingsService.Settings.TransferPort,
+            CertificateHash = QuicTransport.Fingerprint,
+            SenderPort = _settingsService.Settings.AdvertisedPort,
             TotalSize = 0
         };
 
-        using var client = await ConnectAsync(target, cancellationToken);
+        await using var client = await QuicTransport.ConnectAsync(target, cancellationToken);
         using var crypto = new CryptoService();
-        var stream = client.GetStream();
+        await using var stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
 
         await PerformKeyExchangeAsync(stream, crypto, cancellationToken);
         await SendTransferRequestAsync(stream, crypto, request, cancellationToken);
@@ -57,19 +61,20 @@ public sealed class TransferClient
             Type = TransferType.Ping,
             SenderNickname = _settingsService.Settings.Nickname,
             SenderDeviceId = _settingsService.Settings.DeviceId,
-            SenderPort = _settingsService.Settings.TransferPort,
+            CertificateHash = QuicTransport.Fingerprint,
+            SenderPort = _settingsService.Settings.AdvertisedPort,
             TotalSize = 0
         };
 
-        var client = await ConnectAsync(target, cancellationToken);
+        var client = await QuicTransport.ConnectAsync(target, cancellationToken);
         var crypto = new CryptoService();
-        var stream = client.GetStream();
-
+        QuicStream? stream = null;
         try
         {
+            stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
             await PerformKeyExchangeAsync(stream, crypto, cancellationToken);
             await SendTransferRequestAsync(stream, crypto, request, cancellationToken);
-            await WaitForResponseAsync(stream, crypto, cancellationToken);
+            if (!await WaitForResponseAsync(stream, crypto, cancellationToken)) throw new IOException("채팅 연결을 거절했습니다.");
 
             // 연결을 유지 — ChatConnection이 소유권을 가짐
             return new ChatConnection(client, stream, crypto, target.DeviceId, target.Nickname);
@@ -77,7 +82,8 @@ public sealed class TransferClient
         catch
         {
             crypto.Dispose();
-            client.Dispose();
+            if (stream != null) await stream.DisposeAsync();
+            await client.DisposeAsync();
             throw;
         }
     }
@@ -92,14 +98,15 @@ public sealed class TransferClient
             Type = TransferType.Text,
             SenderNickname = _settingsService.Settings.Nickname,
             SenderDeviceId = _settingsService.Settings.DeviceId,
-            SenderPort = _settingsService.Settings.TransferPort,
+            CertificateHash = QuicTransport.Fingerprint,
+            SenderPort = _settingsService.Settings.AdvertisedPort,
             TextContent = text,
             TotalSize = Encoding.UTF8.GetByteCount(text)
         };
 
-        using var client = await ConnectAsync(target, cancellationToken);
+        await using var client = await QuicTransport.ConnectAsync(target, cancellationToken);
         using var crypto = new CryptoService();
-        var stream = client.GetStream();
+        await using var stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
 
         await PerformKeyExchangeAsync(stream, crypto, cancellationToken);
         await SendTransferRequestAsync(stream, crypto, request, cancellationToken);
@@ -114,7 +121,9 @@ public sealed class TransferClient
     /// </summary>
     public async Task SendFilesAsync(DeviceInfo target, IReadOnlyList<string> paths, CancellationToken cancellationToken = default)
     {
-        var files = BuildFileList(paths);
+        var sources = BuildFileList(paths, cancellationToken);
+        if (sources.Count == 0) throw new IOException("보낼 파일을 찾을 수 없습니다.");
+        var files = sources.Select(source => source.Info).ToList();
         var totalSize = files.Sum(f => f.Size);
         var transferId = Guid.NewGuid().ToString("N")[..8];
 
@@ -123,14 +132,15 @@ public sealed class TransferClient
             Type = files.Count is 1 ? TransferType.File : TransferType.Files,
             SenderNickname = _settingsService.Settings.Nickname,
             SenderDeviceId = _settingsService.Settings.DeviceId,
-            SenderPort = _settingsService.Settings.TransferPort,
+            CertificateHash = QuicTransport.Fingerprint,
+            SenderPort = _settingsService.Settings.AdvertisedPort,
             Files = files,
             TotalSize = totalSize
         };
 
-        using var client = await ConnectAsync(target, cancellationToken);
+        await using var client = await QuicTransport.ConnectAsync(target, cancellationToken);
         using var crypto = new CryptoService();
-        var stream = client.GetStream();
+        await using var stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
 
         await PerformKeyExchangeAsync(stream, crypto, cancellationToken);
         await SendTransferRequestAsync(stream, crypto, request, cancellationToken);
@@ -138,60 +148,65 @@ public sealed class TransferClient
         var accepted = await WaitForResponseAsync(stream, crypto, cancellationToken);
         if (!accepted)
         {
-            NotifyProgress(transferId, null, 0, totalSize, TransferStatus.Rejected, target.Nickname);
-            return;
+            NotifyProgress(transferId, null, 0, totalSize, TransferStatus.Rejected, target);
+            throw new OperationCanceledException("상대가 파일 수신을 거절했습니다.");
         }
 
-        // 파일 전송
         long totalSent = 0;
-
-        foreach (var fileInfo in files)
+        try
         {
-            if (fileInfo.IsDirectory)
-                continue;
-
-            // 원본 파일 경로 찾기
-            var sourcePath = FindSourcePath(paths, fileInfo.RelativePath);
-            if (sourcePath is null)
-                continue;
-
-            await using var fileStream = File.OpenRead(sourcePath);
-            var buffer = new byte[NetworkDefaults.FileChunkSize];
-            int bytesRead;
-
-            while ((bytesRead = await fileStream.ReadAsync(buffer, cancellationToken)) > 0)
+            using var chunks = new TransferChunks(stream, crypto);
+            foreach (var (info, sourcePath) in sources)
             {
-                var chunk = buffer.AsSpan(0, bytesRead);
-                var encrypted = crypto.Encrypt(chunk);
-                await SendRawAsync(stream, encrypted, cancellationToken);
-
-                totalSent += bytesRead;
-                NotifyProgress(transferId, fileInfo.RelativePath, totalSent, totalSize,
-                    TransferStatus.InProgress, target.Nickname);
+                if (info.IsDirectory) continue;
+                await using var input = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    NetworkDefaults.FileChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                if (input.Length != info.Size) throw new IOException("전송 중 파일 크기가 바뀌었습니다.");
+                for (long remaining = info.Size; remaining > 0;)
+                {
+                    var count = await chunks.SendAsync(input, remaining, cancellationToken);
+                    remaining -= count;
+                    totalSent += count;
+                    if (chunks.ReportProgress(totalSent, totalSize))
+                        NotifyProgress(transferId, info.RelativePath, totalSent, totalSize, TransferStatus.InProgress, target);
+                }
             }
+            if (!await WaitForResponseAsync(stream, crypto, chunks.Renew(cancellationToken))) throw new IOException("수신 확인 실패");
+            NotifyProgress(transferId, null, totalSize, totalSize, TransferStatus.Completed, target);
         }
-
-        NotifyProgress(transferId, null, totalSize, totalSize, TransferStatus.Completed, target.Nickname);
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            NotifyProgress(transferId, null, totalSent, totalSize, TransferStatus.Failed, target);
+            throw new TimeoutException("30초 동안 파일 전송이 진행되지 않았습니다.", ex);
+        }
+        catch
+        {
+            NotifyProgress(transferId, null, totalSent, totalSize, cancellationToken.IsCancellationRequested
+                ? TransferStatus.Cancelled : TransferStatus.Failed, target);
+            throw;
+        }
     }
 
     /// <summary>
     /// 상대 장치에서 앱 업데이트를 다운로드
     /// </summary>
-    /// <returns>다운로드된 EXE 파일 임시 경로</returns>
+    /// <returns>서명을 검증한 전체 배포본의 작업 폴더</returns>
     public async Task<string?> RequestUpdateAsync(DeviceInfo source, CancellationToken cancellationToken = default)
     {
         var request = new TransferRequest
         {
             Type = TransferType.AppUpdate,
+            TextContent = UpdateBundle.Protocol,
             SenderNickname = _settingsService.Settings.Nickname,
             SenderDeviceId = _settingsService.Settings.DeviceId,
-            SenderPort = _settingsService.Settings.TransferPort,
+            CertificateHash = QuicTransport.Fingerprint,
+            SenderPort = _settingsService.Settings.AdvertisedPort,
             TotalSize = 0
         };
 
-        using var client = await ConnectAsync(source, cancellationToken);
+        await using var client = await QuicTransport.ConnectAsync(source, cancellationToken);
         using var crypto = new CryptoService();
-        var stream = client.GetStream();
+        await using var stream = await client.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
 
         await PerformKeyExchangeAsync(stream, crypto, cancellationToken);
         await SendTransferRequestAsync(stream, crypto, request, cancellationToken);
@@ -200,57 +215,49 @@ public sealed class TransferClient
         if (!accepted)
             return null;
 
-        // 파일 크기 수신
-        var sizeEncrypted = await ReadRawAsync(stream, cancellationToken);
-        var sizeString = Encoding.UTF8.GetString(crypto.Decrypt(sizeEncrypted));
-        if (!long.TryParse(sizeString, out var fileSize) || fileSize <= 0)
-            return null;
-
-        // 임시 파일에 다운로드
-        var tempPath = Path.Combine(Path.GetTempPath(), $"SimplyShare_update_{Guid.NewGuid():N}.exe");
-        await using var fileStream = File.Create(tempPath);
-        long received = 0;
-
-        while (received < fileSize)
+        // 파일을 만들기 전에 공개 키, 파일 길이, 다운그레이드와 광고 버전을 확인한다.
+        var seal = crypto.Decrypt(await ReadRawAsync(stream, cancellationToken, crypto.GetEncryptedLength(UpdateBundle.SealBytes)));
+        var release = UpdateBundle.Authenticate(seal);
+        release.RequireUpgrade(InstalledVersion, source.Version);
+        var job = AutoUpdater.CreateStage(InstallDirectory);
+        try
         {
-            var encrypted = await ReadRawAsync(stream, cancellationToken);
-            var chunk = crypto.Decrypt(encrypted);
-            await fileStream.WriteAsync(chunk, cancellationToken);
-            received += chunk.Length;
+            var next = Path.Combine(job, AutoUpdater.Next);
+            using var chunks = new TransferChunks(stream, crypto);
+            for (int i = 0; i < UpdateBundle.Files.Length; i++)
+            {
+                var file = Path.Combine(next, UpdateBundle.Files[i]);
+                await using var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    NetworkDefaults.FileChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                for (long remaining = release.Length(i); remaining > 0;)
+                {
+                    remaining -= await chunks.ReceiveAsync(output, remaining, cancellationToken);
+                }
+            }
+            await File.WriteAllBytesAsync(Path.Combine(next, UpdateBundle.Seal), seal, cancellationToken);
+            UpdateBundle.Verify(next).RequireUpgrade(InstalledVersion, source.Version);
+            return job;
         }
-
-        return tempPath;
+        catch
+        {
+            AutoUpdater.Discard(job);
+            throw;
+        }
     }
 
     // --- 헬퍼 메서드 ---
 
-    private static async Task<TcpClient> ConnectAsync(DeviceInfo target, CancellationToken cancellationToken)
+    private static async Task PerformKeyExchangeAsync(QuicStream stream, CryptoService crypto, CancellationToken cancellationToken)
     {
-        var client = new TcpClient
-        {
-            NoDelay = true,
-            SendBufferSize = NetworkDefaults.SocketBufferSize,
-            ReceiveBufferSize = NetworkDefaults.SocketBufferSize
-        };
-
-        await client.ConnectAsync(target.IpAddress, target.Port, cancellationToken);
-        return client;
-    }
-
-    private static async Task PerformKeyExchangeAsync(NetworkStream stream, CryptoService crypto, CancellationToken cancellationToken)
-    {
-        // 상대방 공개 키 수신 (서버가 먼저 보냄)
-        var peerPublicKey = await ReadRawAsync(stream, cancellationToken);
-
-        // 내 공개 키 전송
+        // QUIC exposes the stream to its peer only after the first write.
         var myPublicKey = crypto.ExportPublicKey();
         await SendRawAsync(stream, myPublicKey, cancellationToken);
 
-        // 세션 키 유도
+        var peerPublicKey = await ReadRawAsync(stream, cancellationToken);
         crypto.DeriveSessionKey(peerPublicKey);
     }
 
-    private static async Task SendTransferRequestAsync(NetworkStream stream, CryptoService crypto,
+    private static async Task SendTransferRequestAsync(QuicStream stream, CryptoService crypto,
         TransferRequest request, CancellationToken cancellationToken)
     {
         var json = JsonSerializer.Serialize(request, AppJsonContext.Default.TransferRequest);
@@ -259,7 +266,7 @@ public sealed class TransferClient
         await SendRawAsync(stream, encrypted, cancellationToken);
     }
 
-    private static async Task<bool> WaitForResponseAsync(NetworkStream stream, CryptoService crypto,
+    private static async Task<bool> WaitForResponseAsync(QuicStream stream, CryptoService crypto,
         CancellationToken cancellationToken)
     {
         var encrypted = await ReadRawAsync(stream, cancellationToken);
@@ -269,55 +276,38 @@ public sealed class TransferClient
         return response?.Type is TransferMessageType.TransferAccepted;
     }
 
-    private static List<FileTransferInfo> BuildFileList(IReadOnlyList<string> paths)
+    private static List<(FileTransferInfo Info, string Path)> BuildFileList(
+        IReadOnlyList<string> paths, CancellationToken cancellationToken)
     {
-        var files = new List<FileTransferInfo>();
-
-        foreach (var path in paths)
+        var sources = new List<(FileTransferInfo, string)>();
+        void Add(string path, string relative)
         {
-            if (Directory.Exists(path))
+            cancellationToken.ThrowIfCancellationRequested();
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("연결된 폴더와 바로 가기 링크는 전송할 수 없습니다.");
+            bool folder = (attributes & FileAttributes.Directory) != 0;
+            sources.Add((new FileTransferInfo
             {
-                var dirName = Path.GetFileName(path);
-                files.Add(new FileTransferInfo { RelativePath = dirName, Size = 0, IsDirectory = true });
-
-                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
-                {
-                    var relativePath = Path.Combine(dirName, Path.GetRelativePath(path, file));
-                    var info = new FileInfo(file);
-                    files.Add(new FileTransferInfo { RelativePath = relativePath, Size = info.Length });
-                }
-            }
-            else if (File.Exists(path))
-            {
-                var info = new FileInfo(path);
-                files.Add(new FileTransferInfo { RelativePath = info.Name, Size = info.Length });
-            }
+                RelativePath = relative, IsDirectory = folder, Size = folder ? 0 : new FileInfo(path).Length
+            }, path));
+            if (folder)
+                foreach (var child in Directory.EnumerateFileSystemEntries(path))
+                    Add(child, Path.Combine(relative, Path.GetFileName(child)));
         }
 
-        return files;
-    }
-
-    private static string? FindSourcePath(IReadOnlyList<string> basePaths, string relativePath)
-    {
-        foreach (var basePath in basePaths)
+        foreach (var item in paths)
         {
-            if (Directory.Exists(basePath))
-            {
-                var candidate = Path.Combine(Path.GetDirectoryName(basePath)!, relativePath);
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-            else if (File.Exists(basePath) && Path.GetFileName(basePath) == relativePath)
-            {
-                return basePath;
-            }
+            var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(item));
+            var name = Path.GetFileName(path);
+            if (name.Length == 0) throw new IOException("드라이브 안에서 파일이나 폴더를 선택해 주세요.");
+            Add(path, name);
         }
-
-        return null;
+        return sources;
     }
 
     private void NotifyProgress(string transferId, string? currentFile, long sent, long total,
-        TransferStatus status, string peerNickname)
+        TransferStatus status, DeviceInfo peer)
     {
         ProgressChanged?.Invoke(new TransferProgress
         {
@@ -326,14 +316,14 @@ public sealed class TransferClient
             BytesTransferred = sent,
             TotalBytes = total,
             Status = status,
-            PeerNickname = peerNickname,
+            PeerNickname = peer.Nickname, PeerDeviceId = peer.DeviceId,
             Direction = TransferDirection.Send
         });
     }
 
     // --- 저수준 프레임 읽기/쓰기 ---
 
-    private static async Task SendRawAsync(NetworkStream stream, byte[] data, CancellationToken cancellationToken)
+    private static async Task SendRawAsync(QuicStream stream, byte[] data, CancellationToken cancellationToken)
     {
         var lengthBytes = BitConverter.GetBytes(IPAddress.HostToNetworkOrder(data.Length));
         await stream.WriteAsync(lengthBytes, cancellationToken);
@@ -341,12 +331,13 @@ public sealed class TransferClient
         await stream.FlushAsync(cancellationToken);
     }
 
-    private static async Task<byte[]> ReadRawAsync(NetworkStream stream, CancellationToken cancellationToken)
+    private static async Task<byte[]> ReadRawAsync(QuicStream stream, CancellationToken cancellationToken, int maxLength = 16777216)
     {
         var lengthBytes = new byte[4];
         await stream.ReadExactlyAsync(lengthBytes, cancellationToken);
         var length = IPAddress.NetworkToHostOrder(BitConverter.ToInt32(lengthBytes));
 
+        if (length <= 0 || length > maxLength) throw new InvalidDataException("잘못된 메시지 길이");
         var data = new byte[length];
         await stream.ReadExactlyAsync(data, cancellationToken);
         return data;

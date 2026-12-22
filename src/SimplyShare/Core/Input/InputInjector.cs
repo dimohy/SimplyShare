@@ -14,7 +14,8 @@ public static class InputInjector
     {
         try
         {
-            var input = BuildInput(inputEvent);
+            POINT? position = null;
+            var input = BuildInput(inputEvent, ref position);
             if (input.HasValue)
                 Send(input.Value);
         }
@@ -45,9 +46,10 @@ public static class InputInjector
             }
 
             var count = 0;
+            POINT? position = null;
             for (var i = 0; i < inputEvents.Count; i++)
             {
-                var input = BuildInput(inputEvents[i]);
+                var input = BuildInput(inputEvents[i], ref position);
                 if (!input.HasValue)
                     continue;
 
@@ -58,9 +60,9 @@ public static class InputInjector
                 return;
 
             var sent = SendInput((uint)count, inputs, InputStructSize);
-            if (sent == 0)
+            if (sent != count)
             {
-                AppLogger.Log("InputInjector", $"SendInput 배치 실패: {Marshal.GetLastWin32Error()}");
+                AppLogger.Log("InputInjector", $"SendInput 배치 실패 ({sent}/{count}): {Marshal.GetLastWin32Error()}");
             }
         }
         catch (Exception ex)
@@ -69,11 +71,22 @@ public static class InputInjector
         }
     }
 
-    private static INPUT? BuildInput(InputEvent inputEvent)
+    private static INPUT? BuildInput(InputEvent inputEvent, ref POINT? position)
     {
         return inputEvent.Kind switch
         {
-            InputEventKind.MouseMove => BuildMouseMoveInput(inputEvent.Arg1, inputEvent.Arg2),
+            // MOUSEEVENTF_ABSOLUTE without VIRTUALDESK addresses the primary monitor
+            // shown in the shared image, even if another monitor is left of it.
+            InputEventKind.ScreenMove when (uint)inputEvent.Arg1 <= ushort.MaxValue &&
+                (uint)inputEvent.Arg2 <= ushort.MaxValue => new INPUT
+                {
+                    type = INPUT_MOUSE, U = new InputUnion
+                    {
+                        mi = new MOUSEINPUT { dx = inputEvent.Arg1, dy = inputEvent.Arg2,
+                            dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dwExtraInfo = InjectedExtraInfo }
+                    }
+                },
+            InputEventKind.MouseMove => BuildMouseMoveInput(inputEvent, ref position),
             InputEventKind.MouseDown => BuildMouseButtonInput(inputEvent.Arg1, true),
             InputEventKind.MouseUp => BuildMouseButtonInput(inputEvent.Arg1, false),
             InputEventKind.MouseWheel => BuildMouseWheelInput(inputEvent.Arg1),
@@ -83,33 +96,34 @@ public static class InputInjector
         };
     }
 
-    private static INPUT? BuildMouseMoveInput(int dx, int dy)
+    private static INPUT? BuildMouseMoveInput(InputEvent move, ref POINT? position)
     {
-        if (dx == 0 && dy == 0)
+        int dx = move.Arg1, dy = move.Arg2;
+        if (move.DesktopPosition is { } target)
+        {
+            position = new POINT { X = target.X, Y = target.Y };
+            dx = dy = 0;
+        }
+        else if (dx == 0 && dy == 0)
             return null;
 
-        if (!GetCursorPos(out var pt))
+        // SendInput is called after the whole batch is built. GetCursorPos cannot
+        // yet reflect a previous move in this batch.
+        if (position is not { } pt && !GetCursorPos(out pt))
             return null;
 
         var bounds = ScreenInfo.VirtualScreen;
-        var targetX = pt.X + dx;
-        var targetY = pt.Y + dy;
-
-        if (targetX < bounds.Left) targetX = bounds.Left;
-        if (targetX > bounds.Right - 1) targetX = bounds.Right - 1;
-        if (targetY < bounds.Top) targetY = bounds.Top;
-        if (targetY > bounds.Bottom - 1) targetY = bounds.Bottom - 1;
+        var targetX = (int)Math.Clamp((long)pt.X + dx, bounds.Left, bounds.Right - 1);
+        var targetY = (int)Math.Clamp((long)pt.Y + dy, bounds.Top, bounds.Bottom - 1);
+        position = new POINT { X = targetX, Y = targetY };
 
         var width = Math.Max(1, bounds.Width);
         var height = Math.Max(1, bounds.Height);
 
-        var normX = (int)Math.Round((targetX - bounds.Left) * 65535.0 / Math.Max(1, width - 1));
-        var normY = (int)Math.Round((targetY - bounds.Top) * 65535.0 / Math.Max(1, height - 1));
-
-        if (normX < 0) normX = 0;
-        if (normX > 65535) normX = 65535;
-        if (normY < 0) normY = 0;
-        if (normY > 65535) normY = 65535;
+        // SendInput maps 65536 buckets to the virtual desktop. Aim for the
+        // middle of a pixel, including displays to the left of the primary.
+        var normX = (int)((targetX - bounds.Left + .5) * 65536 / width);
+        var normY = (int)((targetY - bounds.Top + .5) * 65536 / height);
 
         return new INPUT
         {
@@ -173,9 +187,13 @@ public static class InputInjector
 
     private static INPUT? BuildKeyInput(int virtualKey, bool isDown)
     {
-        if (virtualKey is <= 0 or > 0xFFFF)
+        if (virtualKey is <= 0 or >= 0xFF)
             return null;
 
+        // Navigation keys and right Ctrl/Alt have an E0-prefixed scan code.
+        // Without the extended bit some applications interpret them as keypad keys.
+        bool extended = virtualKey is >= 0x21 and <= 0x28 or 0x2C or 0x2D or 0x2E or
+            0x5B or 0x5C or 0x5D or 0x6F or 0x90 or 0xA3 or 0xA5;
         return new INPUT
         {
             type = INPUT_KEYBOARD,
@@ -184,37 +202,11 @@ public static class InputInjector
                 ki = new KEYBDINPUT
                 {
                     wVk = (ushort)virtualKey,
-                    dwFlags = isDown ? 0u : KEYEVENTF_KEYUP,
+                    dwFlags = (isDown ? 0u : KEYEVENTF_KEYUP) | (extended ? KEYEVENTF_EXTENDEDKEY : 0u),
                     dwExtraInfo = InjectedExtraInfo
                 }
             }
         };
-    }
-
-    private static void SendMouseMove(int dx, int dy)
-    {
-        var input = BuildMouseMoveInput(dx, dy);
-        if (input.HasValue)
-            Send(input.Value);
-    }
-
-    private static void SendMouseWheel(int delta)
-    {
-        Send(BuildMouseWheelInput(delta));
-    }
-
-    private static void SendMouseButton(int button, bool isDown)
-    {
-        var input = BuildMouseButtonInput(button, isDown);
-        if (input.HasValue)
-            Send(input.Value);
-    }
-
-    private static void SendKey(int virtualKey, bool isDown)
-    {
-        var input = BuildKeyInput(virtualKey, isDown);
-        if (input.HasValue)
-            Send(input.Value);
     }
 
     private static void Send(INPUT input)
@@ -243,6 +235,7 @@ public static class InputInjector
     private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
 
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
 
     [DllImport("user32.dll", SetLastError = true)]

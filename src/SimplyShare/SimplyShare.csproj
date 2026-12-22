@@ -2,22 +2,22 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows7.0</TargetFramework>
+    <TargetFramework>net11.0-windows7.0</TargetFramework>
     <LangVersion>14</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>SimplyShare</RootNamespace>
     <AssemblyName>SimplyShare</AssemblyName>
-    <Version>1.0.70</Version>
+    <Version>1.1.0</Version>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
 
-    <!-- 배포: NativeAOT + Size 최적화 -->
+    <!-- 배포: Native AOT, 화면 공유 처리 속도 우선 -->
     <PublishAot>true</PublishAot>
     <SelfContained>true</SelfContained>
     <PublishTrimmed>true</PublishTrimmed>
     <StripSymbols>true</StripSymbols>
-    <OptimizationPreference>Size</OptimizationPreference>
+    <OptimizationPreference>Speed</OptimizationPreference>
     <InvariantGlobalization>true</InvariantGlobalization>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
 
@@ -27,12 +27,16 @@
 
   <ItemGroup>
     <!-- DI -->
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.*" />
-    <PackageReference Include="Duxel.Windows.App" Version="0.2.11-preview" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
+    <PackageReference Include="Duxel.Fluent2" Version="0.6.5" />
+    <PackageReference Include="Duxel.Windows.App" Version="0.6.5" />
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SimplyShareVerification" />
+    <EmbeddedResource Include="Assets\ReleasePublicKey.txt" LogicalName="ReleasePublicKey.txt" />
     <EmbeddedResource Include="Assets\app.ico" LogicalName="app.ico" />
+    <EmbeddedResource Include="Assets\*.svg" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
@@ -47,9 +51,8 @@
     <Compile Remove="Views\**\*.cs" />
   </ItemGroup>
 
+  <!-- Native AOT strips the runtime pack. System.Net.Quic loads MsQuic at runtime. -->
+  <Target Name="PublishMsQuic" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <Copy SourceFiles="$(TargetDir)msquic.dll" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
-
-
-
-
-

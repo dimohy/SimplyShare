@@ -13,20 +13,29 @@ public sealed class SettingsService : ISettingsService
 {
     private const string StartupRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupValueName = "SimplyShare";
-    private static readonly string SettingsDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SimplyShare");
+    private readonly string _directory, _path;
+    private readonly Action<bool> _applyStartup;
 
-    private static readonly string SettingsPath =
-        Path.Combine(SettingsDir, "settings.json");
+    /// <summary>현재 Windows 사용자의 앱 설정을 관리합니다.</summary>
+    public SettingsService() : this(Path.Combine(Environment.GetFolderPath(
+        Environment.SpecialFolder.LocalApplicationData), "SimplyShare"), ApplyStartupRegistration) { }
 
+    internal SettingsService(string directory, Action<bool> applyStartup)
+    {
+        _directory = directory;
+        _path = Path.Combine(directory, "settings.json");
+        _applyStartup = applyStartup;
+    }
+
+    private readonly SemaphoreSlim _saving = new(1, 1);
     public AppSettings Settings { get; private set; } = new();
 
     public async Task LoadAsync(CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(SettingsPath))
+        if (!File.Exists(_path))
             return;
 
-        await using var stream = File.OpenRead(SettingsPath);
+        await using var stream = File.OpenRead(_path);
         var loaded = await JsonSerializer.DeserializeAsync(
             stream,
             AppJsonContext.Default.AppSettings,
@@ -38,12 +47,19 @@ public sealed class SettingsService : ISettingsService
 
     public async Task SaveAsync(CancellationToken cancellationToken = default)
     {
-        Directory.CreateDirectory(SettingsDir);
-        var temporaryPath = $"{SettingsPath}.tmp";
+        await _saving.WaitAsync(cancellationToken);
+        try { await SaveCoreAsync(cancellationToken); }
+        finally { _saving.Release(); }
+    }
+
+    private async Task SaveCoreAsync(CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(_directory);
+        var temporaryPath = $"{_path}.{Guid.NewGuid():N}.tmp";
 
         try
         {
-            await using (var stream = File.Create(temporaryPath))
+            await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 await JsonSerializer.SerializeAsync(
                     stream,
@@ -52,8 +68,9 @@ public sealed class SettingsService : ISettingsService
                     cancellationToken);
             }
 
-            ApplyStartupRegistration(Settings.RunAtStartup);
-            File.Move(temporaryPath, SettingsPath, overwrite: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            _applyStartup(Settings.RunAtStartup);
+            File.Move(temporaryPath, _path, overwrite: true);
         }
         finally
         {

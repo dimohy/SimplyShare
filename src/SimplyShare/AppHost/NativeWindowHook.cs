@@ -1,35 +1,32 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
+using SimplyShare.Core.Input;
 using SimplyShare.Core;
 
 namespace SimplyShare.AppHost;
 
 internal sealed class NativeWindowHook : IDisposable
 {
-    private const uint WmClose = 0x0010;
     private const uint WmDropFiles = 0x0233;
-    private const int SwMinimize = 6;
+    private const int SwShowNa = 8;
     private static readonly SubclassProcedure Procedure = WindowProcedure;
     private static long _nextSubclassId;
 
     private readonly nint _windowHandle;
     private readonly nuint _subclassId;
-    private readonly Action<IReadOnlyList<string>> _filesDropped;
-    private readonly Action? _closeRequested;
+    private readonly Action<IReadOnlyList<string>>? _filesDropped;
+    private readonly Func<uint, nuint, nint, bool>? _input;
     private GCHandle _selfHandle;
-    private int _allowClose;
-    private int _closePending;
     private int _disposed;
 
     public NativeWindowHook(
         nint windowHandle,
-        Action<IReadOnlyList<string>> filesDropped,
-        Action? closeRequested = null)
+        Action<IReadOnlyList<string>>? filesDropped = null,
+        Func<uint, nuint, nint, bool>? input = null)
     {
         _windowHandle = windowHandle;
         _filesDropped = filesDropped;
-        _closeRequested = closeRequested;
+        _input = input;
         _subclassId = unchecked((nuint)Interlocked.Increment(ref _nextSubclassId));
         _selfHandle = GCHandle.Alloc(this);
 
@@ -39,33 +36,26 @@ internal sealed class NativeWindowHook : IDisposable
             throw new Win32Exception(Marshal.GetLastWin32Error(), "창 메시지 훅을 설치하지 못했습니다.");
         }
 
-        DragAcceptFiles(windowHandle, true);
-    }
-
-    public void CloseAfterNotification()
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            return;
-        }
-
-        Interlocked.Exchange(ref _allowClose, 1);
-        _ = PostMessageW(_windowHandle, WmClose, nuint.Zero, nint.Zero);
-    }
-
-    public static bool MinimizeIfNeeded(nint windowHandle)
-    {
-        if (windowHandle == nint.Zero || IsIconic(windowHandle))
-        {
-            return false;
-        }
-
-        _ = ShowWindow(windowHandle, SwMinimize);
-        return true;
+        if (_filesDropped != null) DragAcceptFiles(windowHandle, true);
     }
 
     public static bool IsMinimized(nint windowHandle)
         => windowHandle != nint.Zero && IsIconic(windowHandle);
+
+    internal static bool CanHide(nint windowHandle)
+        => windowHandle != 0 && IsWindowVisible(windowHandle) && !IsIconic(windowHandle);
+
+    // Minimizing the main window also triggers the tray's WM_SIZE handler.
+    // Hiding it directly preserves a usable client area for queued UI updates.
+    internal static bool HideIfVisible(nint windowHandle)
+        => CanHide(windowHandle) && ShowWindow(windowHandle, 0);
+
+    // Returning control must leave focus in the document the user was editing.
+    internal static void ShowWithoutActivation(nint windowHandle)
+    {
+        if (windowHandle != 0 && !IsWindowVisible(windowHandle))
+            _ = ShowWindow(windowHandle, SwShowNa);
+    }
 
     public void Dispose()
     {
@@ -74,7 +64,7 @@ internal sealed class NativeWindowHook : IDisposable
             return;
         }
 
-        DragAcceptFiles(_windowHandle, false);
+        if (_filesDropped != null) DragAcceptFiles(_windowHandle, false);
         _ = RemoveWindowSubclass(_windowHandle, Procedure, _subclassId);
         if (_selfHandle.IsAllocated)
         {
@@ -100,21 +90,16 @@ internal sealed class NativeWindowHook : IDisposable
                 return nint.Zero;
             }
 
-            if (message == WmClose && hook._closeRequested is not null && Volatile.Read(ref hook._allowClose) == 0)
-            {
-                if (Interlocked.CompareExchange(ref hook._closePending, 1, 0) == 0)
-                {
-                    hook._closeRequested();
-                }
-
-                return nint.Zero;
-            }
+            // Injected events must not cascade to another peer or grant sharing rights.
+            if (message is >= 0x100 and <= 0x109 or >= 0x200 and <= 0x20E &&
+                GetMessageExtraInfo() == InputInjector.InjectedExtraInfo) return 0;
+            if (hook._input?.Invoke(message, wParam, lParam) == true) return 0;
         }
 
         return DefSubclassProc(windowHandle, message, wParam, lParam);
     }
 
-    private void HandleDroppedFiles(nint dropHandle)
+    private unsafe void HandleDroppedFiles(nint dropHandle)
     {
         try
         {
@@ -124,14 +109,17 @@ internal sealed class NativeWindowHook : IDisposable
             for (uint index = 0; index < fileCount; index++)
             {
                 var characterCount = DragQueryFileW(dropHandle, index, null, 0);
-                var buffer = new StringBuilder((int)characterCount + 1);
-                _ = DragQueryFileW(dropHandle, index, buffer, (uint)buffer.Capacity);
-                paths.Add(buffer.ToString());
+                var buffer = new char[characterCount + 1];
+                fixed (char* path = buffer)
+                {
+                    if (characterCount > 0 && DragQueryFileW(dropHandle, index, path, characterCount + 1) == characterCount)
+                        paths.Add(new string(path, 0, (int)characterCount));
+                }
             }
 
             if (paths.Count > 0)
             {
-                _filesDropped(paths);
+                _filesDropped?.Invoke(paths);
             }
         }
         catch (Exception ex)
@@ -175,14 +163,13 @@ internal sealed class NativeWindowHook : IDisposable
     private static extern void DragAcceptFiles(nint windowHandle, [MarshalAs(UnmanagedType.Bool)] bool accept);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern uint DragQueryFileW(nint dropHandle, uint fileIndex, StringBuilder? fileName, uint characterCount);
+    private static extern unsafe uint DragQueryFileW(nint dropHandle, uint fileIndex, char* fileName, uint characterCount);
 
     [DllImport("shell32.dll")]
     private static extern void DragFinish(nint dropHandle);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessageW(nint windowHandle, uint message, nuint wParam, nint lParam);
+    [DllImport("user32.dll")]
+    private static extern nint GetMessageExtraInfo();
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(nint windowHandle, int command);
@@ -190,4 +177,7 @@ internal sealed class NativeWindowHook : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsIconic(nint windowHandle);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(nint windowHandle);
 }

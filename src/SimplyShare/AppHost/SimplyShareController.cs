@@ -13,36 +13,127 @@ namespace SimplyShare.AppHost;
 internal sealed class SimplyShareController
 {
     private readonly ISettingsService _settingsService;
+    private readonly Func<IReadOnlyList<string>, string?> _localAddress;
     private readonly IDiscoveryService _discoveryService;
     private readonly ITransferService _transferService;
     private readonly IClipboardService _clipboardService;
     private readonly ConcurrentQueue<Action> _uiActions = new();
-    private readonly Dictionary<string, ChatSessionState> _chatSessions = [];
-    private readonly Dictionary<string, ChatWindowState> _chatWindowStates = [];
+    private readonly Dictionary<string, DuxelModelessWindow> _viewers = [];
+    private readonly HashSet<string> _unread = [];
+    private readonly HashSet<string> _incomingRequests = [];
+    private readonly HashSet<string> _viewWhenReady = [];
+    private NativeWindowHook? _mainHook;
+    private readonly Dictionary<string, DeviceSession> _sessions = [];
     private readonly Dictionary<string, DuxelModelessWindow> _chatWindows = [];
     private readonly HashSet<string> _remoteUiInterferenceDeviceIds = [];
-    private readonly HashSet<string> _autoMinimizedChatDeviceIds = [];
+    private readonly HashSet<string> _autoHiddenChatDeviceIds = [];
     private readonly List<DeviceInfo> _devices = [];
+    // Permission follows the authenticated process certificate and expires when either app restarts.
+    private readonly ConcurrentDictionary<string, string> _filePermissions = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _transferPromptLock = new(1, 1);
     private readonly object _remoteCursorOverlaySync = new();
     private NativeRemoteCursorOverlay? _remoteCursorOverlay;
     private nint _mainWindowHandle;
     private int _isInitialized;
     private int _isUpdating;
+    private long _retryUpdateAfter;
+    private Task? _updateDownload;
+    internal string[] StartupArguments { get; set; } = [];
+    internal sealed record UpdateOffer(string Folder, string Version);
+    internal UpdateOffer? PendingUpdate { get; private set; }
+    private UpdateOffer? _restart;
+    internal bool CandidateFailed => AutoUpdater.StartingCandidate(StartupArguments) && _runtimeStarted == 0;
+    internal bool ShowUpdate { get; set; }
+    internal QuickTransfer Quick { get; }
+    internal bool CanRestart => !Quick.Sending && Quick.Pending == null && !_transferService.Transferring && _transferPromptLock.CurrentCount > 0
+        && _isSettingsWindowOpen == 0 && !ConnectingPeer && _sessions.Values.All(peer => !peer.BusyForUpdate);
     private int _isSettingsWindowOpen;
     private int _runtimeStarted;
-    private bool _autoMinimizedMainWindow;
+    private readonly CancellationTokenSource _lifetime = new();
+    internal bool ConnectingPeer { get; private set; }
+
+    internal void CopyInvite()
+    {
+        if (!System.Net.IPAddress.TryParse(LocalIpAddress, out _))
+        {
+            StatusMessage = "네트워크 연결을 확인해 주세요.";
+            return;
+        }
+        if (Settings.BoundTransferPort != Settings.TransferPort)
+        {
+            StatusMessage = "포트를 변경했습니다. 앱을 다시 시작한 후 복사해 주세요.";
+            return;
+        }
+        var code = PeerInvite.Create(Settings, LocalIpAddress);
+        StatusMessage = _clipboardService.SetText(code)
+            ? "초대 코드를 복사했습니다. 앱을 다시 켜면 코드가 바뀝니다."
+            : "초대 코드를 복사할 수 없습니다.";
+    }
+
+    internal void Join(string code)
+    {
+        if (ConnectingPeer) return;
+        if (PeerInvite.Parse(code, Settings) is not { } peer)
+        {
+            StatusMessage = "상대의 초대 코드와 허용 네트워크 대역을 확인해 주세요.";
+            return;
+        }
+        if (_sessions.TryGetValue(peer.DeviceId, out var existing) && existing.IsChatConnected)
+        {
+            SelectDevice(peer.DeviceId);
+            StatusMessage = $"{existing.TargetDevice.Nickname} 기기와 이미 연결되어 있습니다.";
+            return;
+        }
+        ConnectingPeer = true;
+        StatusMessage = "상대 기기에 직접 연결하는 중…";
+        _ = JoinAsync(peer, _lifetime.Token);
+    }
+
+    private async Task JoinAsync(DeviceInfo peer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(12));
+            var chat = await _transferService.ConnectChatAsync(peer, timeout.Token);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                chat.Dispose();
+                return;
+            }
+            _discoveryService.AddOrUpdateDevice(peer);
+            EnqueueUi(() =>
+            {
+                ConnectingPeer = false;
+                AttachPeer(peer, chat, isInitiator: true);
+                StatusMessage = $"{peer.Nickname} 기기와 직접 연결했습니다.";
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log(nameof(SimplyShareController), $"QUIC 연결 실패: {ex.Message}");
+            EnqueueUi(() =>
+            {
+                ConnectingPeer = false;
+                StatusMessage = "연결 실패. 새 초대 코드와 방화벽 설정을 확인해 주세요.";
+            });
+        }
+    }
+    private bool _autoHiddenMainWindow;
 
     public SimplyShareController(
         ISettingsService settingsService,
         IDiscoveryService discoveryService,
         ITransferService transferService,
-        IClipboardService clipboardService)
+        IClipboardService clipboardService,
+        Func<IReadOnlyList<string>, string?>? localAddress = null)
     {
+        _localAddress = localAddress ?? TryGetLocalIpv4;
         _settingsService = settingsService;
         _discoveryService = discoveryService;
         _transferService = transferService;
         _clipboardService = clipboardService;
+        Quick = new(transferService, clipboardService, EnqueueUi, text => StatusMessage = text, _lifetime.Token);
     }
 
     public readonly SettingsDraft SettingsDraft = new();
@@ -50,7 +141,6 @@ internal sealed class SimplyShareController
 
     public string StatusMessage { get; private set; } = "초기화 중...";
     public string LocalIpAddress { get; private set; } = "감지 중...";
-    public string? ClipboardText { get; private set; }
     public string? SelectedDeviceId { get; private set; }
     public TransferProgress? ActiveTransferProgress { get; private set; }
     public string? LastError { get; private set; }
@@ -60,8 +150,8 @@ internal sealed class SimplyShareController
     public bool IsSetupRequired => !Settings.IsSetupCompleted;
     public IReadOnlyList<DeviceInfo> Devices => _devices;
 
-    public ChatSessionState? SelectedSession
-        => SelectedDeviceId is not null && _chatSessions.TryGetValue(SelectedDeviceId, out var session)
+    internal DeviceSession? SelectedSession
+        => SelectedDeviceId is not null && _sessions.TryGetValue(SelectedDeviceId, out var session)
             ? session
             : null;
 
@@ -73,6 +163,7 @@ internal sealed class SimplyShareController
         }
 
         await _settingsService.LoadAsync(cancellationToken);
+        SimplyShareTheme.IsDark = Settings.DarkMode ?? (Duxel.Platform.Windows.WindowsSystemTheme.GetAppColorScheme() == Duxel.Core.UiSystemColorScheme.Dark);
         LoadDraftsFromSettings();
         RefreshLocalIpAddress();
 
@@ -84,24 +175,39 @@ internal sealed class SimplyShareController
         _transferService.FilesReceived += HandleFilesReceived;
         _transferService.PeerConnected += HandlePeerConnected;
         _transferService.ChatEstablished += HandleChatEstablished;
-        _clipboardService.ClipboardTextChanged += HandleClipboardTextChanged;
 
         if (!IsSetupRequired)
         {
-            await StartRuntimeServicesAsync(cancellationToken);
-        }
-
-        var lastUpdateStatus = AutoUpdater.ConsumeLastUpdateStatus();
-        if (!string.IsNullOrWhiteSpace(lastUpdateStatus))
-        {
-            LastError = lastUpdateStatus;
-            StatusMessage = lastUpdateStatus;
-            return;
+            try
+            {
+                const int BusyRetries = 20;
+                for (int attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        await StartRuntimeServicesAsync(cancellationToken);
+                        break;
+                    }
+                    catch (Exception ex) when (AutoUpdater.Restarting(StartupArguments) && attempt < BusyRetries &&
+                        ex is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse or SocketError.AccessDenied })
+                    {
+                        await Task.Delay(250, cancellationToken);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is System.Net.Quic.QuicException or SocketException or PlatformNotSupportedException)
+            {
+                AppLogger.Log(nameof(SimplyShareController), ex.Message);
+                StatusMessage = LastError = ex is PlatformNotSupportedException
+                    ? "QUIC를 사용할 수 없습니다. Windows와 msquic.dll을 확인해 주세요."
+                    : "연결을 시작할 수 없습니다. 포트 설정을 확인하고 다시 실행해 주세요.";
+                return;
+            }
         }
 
         StatusMessage = IsSetupRequired
             ? "초기 설정을 완료하면 검색과 전송을 시작합니다."
-            : "같은 네트워크의 장치를 검색 중...";
+            : "주변 기기를 찾고 있습니다.";
     }
 
     public async Task ShutdownAsync(CancellationToken cancellationToken = default)
@@ -111,6 +217,12 @@ internal sealed class SimplyShareController
             return;
         }
 
+        _mainHook?.Dispose();
+        _lifetime.Cancel();
+        await Quick.Active;
+        if (_updateDownload != null) await _updateDownload;
+        if (PendingUpdate is { } pending) AutoUpdater.Discard(pending.Folder);
+        foreach (var viewer in _viewers.Values) viewer.RequestClose();
         _discoveryService.DevicesChanged -= HandleDevicesChanged;
         _discoveryService.UpdateAvailable -= HandleUpdateAvailable;
         _transferService.TransferRequested -= HandleTransferRequestedAsync;
@@ -119,34 +231,42 @@ internal sealed class SimplyShareController
         _transferService.FilesReceived -= HandleFilesReceived;
         _transferService.PeerConnected -= HandlePeerConnected;
         _transferService.ChatEstablished -= HandleChatEstablished;
-        _clipboardService.ClipboardTextChanged -= HandleClipboardTextChanged;
+        _clipboardService.Stop();
 
-        if (Interlocked.Exchange(ref _runtimeStarted, 0) != 0)
-        {
-            _clipboardService.Stop();
-        }
+        var wasRunning = Interlocked.Exchange(ref _runtimeStarted, 0) != 0;
 
         foreach (var chatWindow in _chatWindows.Values)
         {
             chatWindow.RequestClose();
         }
 
-        foreach (var chatWindowState in _chatWindowStates.Values)
+        foreach (var chatWindowState in _sessions.Values)
         {
             chatWindowState.Dispose();
         }
 
+        _viewers.Clear();
         _chatWindows.Clear();
-        _chatWindowStates.Clear();
+        _sessions.Clear();
         lock (_remoteCursorOverlaySync)
         {
             _remoteCursorOverlay?.Dispose();
             _remoteCursorOverlay = null;
         }
-        if (!IsSetupRequired)
+        if (wasRunning)
         {
             await _transferService.StopServerAsync(cancellationToken);
             await _discoveryService.StopAsync(cancellationToken);
+        }
+        // Start the installer only after all listeners and sessions have released their handles.
+        if (_restart is { } prepared)
+        {
+            try { AutoUpdater.RestartPrepared(prepared.Folder, prepared.Version); }
+            catch (Exception e)
+            {
+                AppLogger.Log(nameof(SimplyShareController), $"설치 도우미를 시작하지 못했습니다. 백업 보존: {e}");
+                Environment.ExitCode = 1;
+            }
         }
     }
 
@@ -160,6 +280,7 @@ internal sealed class SimplyShareController
         var completed = false;
         await DuxelWindowsApp.ShowModalAsync(closeRequested => new DuxelAppOptions
         {
+            Design = SimplyShareTheme.Design,
             Window = new DuxelWindowOptions
             {
                 Title = "SimplyShare - 초기 설정",
@@ -172,19 +293,10 @@ internal sealed class SimplyShareController
                 ShowMaximizeButton = false,
                 CenterOnScreen = true,
                 IconData = IconData,
+                WindowCreated = SimplyShareTheme.TitleBar,
             },
-            Renderer = new DuxelRendererOptions
-            {
-                Profile = DuxelPerformanceProfile.Display,
-                MsaaSamples = 0,
-                FontLinearSampling = false,
-            },
-            Font = new DuxelFontOptions
-            {
-                FontSize = 14,
-                FastStartup = false,
-                StartupGlyphs = SimplyShareGlyphCatalog.All,
-            },
+            Renderer = SimplyShareTheme.CompactRenderer,
+            Font = SimplyShareTheme.CompactFont,
             Screen = new SimplyShareSetupScreen(SetupDraft, () =>
             {
                 var error = TryCompleteInitialSetup();
@@ -196,7 +308,7 @@ internal sealed class SimplyShareController
         return completed;
     }
 
-    private string? TryCompleteInitialSetup()
+    internal string? TryCompleteInitialSetup()
     {
         try
         {
@@ -221,10 +333,13 @@ internal sealed class SimplyShareController
         try
         {
             Directory.CreateDirectory(Settings.DownloadPath);
-            await _discoveryService.StartAsync(cancellationToken);
             await _transferService.StartServerAsync(cancellationToken);
-            _clipboardService.Start();
-            ClipboardText = _clipboardService.CurrentText;
+            try { await _discoveryService.StartAsync(cancellationToken); }
+            catch
+            {
+                await _transferService.StopServerAsync(CancellationToken.None);
+                throw;
+            }
         }
         catch
         {
@@ -235,19 +350,98 @@ internal sealed class SimplyShareController
 
     public void DrainUiActions()
     {
-        while (_uiActions.TryDequeue(out var action))
-        {
-            action();
-        }
+        while (_uiActions.TryDequeue(out var action)) action();
+        foreach (var peer in _sessions.Values) peer.DrainUiActions();
     }
 
     public void SelectDevice(string deviceId)
     {
+        if (_devices.FirstOrDefault(device => device.DeviceId == deviceId) is not { } device) return;
         SelectedDeviceId = deviceId;
+        GetOrCreateSession(device).EnsureConnected();
+    }
 
-        if (_devices.FirstOrDefault(device => device.DeviceId == deviceId) is { } device)
+    internal bool HasUnread(string id) => _unread.Contains(id);
+    internal DeviceSession? Session(string id) => _sessions.GetValueOrDefault(id);
+    internal bool ChatIsOpen(string id) => _chatWindows.TryGetValue(id, out var chat) && !chat.IsClosed;
+
+    internal void SetInput(DeviceSession peer, bool enabled)
+    {
+        if (enabled)
+            foreach (var other in _sessions.Values)
+                if (other != peer && other.IsInputSharingEnabled) other.SetInputSharingEnabled(false);
+        peer.SetInputSharingEnabled(enabled);
+    }
+
+    internal void SetClipboard(DeviceSession peer, bool enabled)
+    {
+        if (enabled)
+            foreach (var other in _sessions.Values)
+                if (other != peer && other.IsClipboardSharingEnabled) other.SetClipboardSharingEnabled(false);
+        peer.SetClipboardSharingEnabled(enabled);
+    }
+
+    internal void ChooseFiles(DeviceSession? peer, bool quick = false)
+    {
+        try
         {
-            _ = GetOrCreateSession(device);
+            var files = NativeFileDialog.PickFiles("전송할 파일 선택", _mainWindowHandle);
+            if (files.Count == 0) return;
+            if (quick) Quick.Prepare(_devices, peer?.TargetDevice, files);
+            else SendFiles(peer, files);
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            AppLogger.Log(nameof(NativeFileDialog), ex.Message);
+            StatusMessage = "파일을 선택하지 못했습니다. 이 창에 끌어다 놓아 주세요.";
+        }
+    }
+
+    private void SendFiles(DeviceSession? peer, IReadOnlyList<string> paths)
+    {
+        if (peer == null)
+        {
+            StatusMessage = "파일을 보낼 기기를 먼저 선택해 주세요.";
+            return;
+        }
+        lock (peer.Sync) peer.BeginSendFiles(paths);
+        StatusMessage = $"{peer.TargetDevice.Nickname} 기기로 파일을 보냅니다.";
+    }
+
+    internal void OpenDownloads()
+    {
+        try
+        {
+            var directory = Directory.CreateDirectory(NormalizePath(Settings.DownloadPath));
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(directory.FullName) { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException)
+        {
+            AppLogger.Log(nameof(SimplyShareController), ex.Message);
+            StatusMessage = "받은 파일을 저장한 폴더를 열 수 없습니다.";
+        }
+    }
+
+    internal void ToggleTheme()
+    {
+        SimplyShareTheme.IsDark = !SimplyShareTheme.IsDark;
+        Settings.DarkMode = SimplyShareTheme.IsDark;
+        SimplyShareTheme.TitleBar(_mainWindowHandle);
+        foreach (var window in _chatWindows.Values.Concat(_viewers.Values))
+            if (!window.IsClosed) SimplyShareTheme.TitleBar(window.WindowHandle);
+        foreach (var peer in _sessions.Values) peer.Refresh();
+        DuxelApp.RequestFrame();
+        _ = SaveThemeAsync();
+    }
+
+    private async Task SaveThemeAsync()
+    {
+        try { await _settingsService.SaveAsync(_lifetime.Token); }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            AppLogger.Log(nameof(SimplyShareController), ex.Message);
+            EnqueueUi(() => StatusMessage = "테마를 저장하지 못했습니다.");
         }
     }
 
@@ -259,7 +453,55 @@ internal sealed class SimplyShareController
 
     public void AttachMainWindowHandle(nint windowHandle)
     {
+        SimplyShareTheme.TitleBar(windowHandle);
         Interlocked.Exchange(ref _mainWindowHandle, windowHandle);
+        _mainHook = new NativeWindowHook(windowHandle, paths =>
+        {
+            var id = SelectedDeviceId;
+            EnqueueUi(() =>
+            {
+                var destination = id == null ? null : Session(id);
+                if (Quick.Visible && !ShowUpdate)
+                {
+                    if (Quick.Pending == null && !Quick.Sending) Quick.Prepare(_devices, destination?.TargetDevice, paths);
+                    return;
+                }
+                SendFiles(destination, paths);
+            });
+        }, input: (message, _, value) =>
+        {
+            const uint WmClipboardUpdate = 0x031D;
+            if (message == WmClipboardUpdate)
+            {
+                _clipboardService.NotifyChange();
+                if (Quick.Visible) DuxelApp.RequestFrame();
+                return true;
+            }
+            if (!NativeTrayNotification.IsClick(message, value)) return false;
+            RestoreMainWindow();
+            return true;
+        });
+        if (!_clipboardService.Start(windowHandle))
+            StatusMessage = "클립보드 변경 알림을 켤 수 없습니다.";
+        _ = ReleaseIdleBuffersAsync(_lifetime.Token);
+    }
+
+    private int _idleGeneration;
+
+    // Duxel loads fonts on first paint and allocates image buffers for each viewer.
+    // Reclaim temporary allocations only after the last window change has settled.
+    private async Task ReleaseIdleBuffersAsync(CancellationToken token)
+    {
+        const int SettleMilliseconds = 2000;
+        int generation = Interlocked.Increment(ref _idleGeneration);
+        try { await Task.Delay(SettleMilliseconds, token); }
+        catch (OperationCanceledException) { return; }
+        EnqueueUi(() =>
+        {
+            if (generation != Volatile.Read(ref _idleGeneration) || token.IsCancellationRequested ||
+                _viewers.Count != 0 || !CanRestart || _isUpdating != 0) return;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        });
     }
 
     public void RestoreMainWindow()
@@ -291,6 +533,7 @@ internal sealed class SimplyShareController
 
             await DuxelWindowsApp.ShowModalAsync(closeRequested => new DuxelAppOptions
             {
+                Design = SimplyShareTheme.Design,
                 Window = new DuxelWindowOptions
                 {
                     Title = "SimplyShare - 설정",
@@ -305,23 +548,14 @@ internal sealed class SimplyShareController
                     CenterOnOwner = ownerWindowHandle != nint.Zero,
                     OwnerWindowHandle = ownerWindowHandle,
                     IconData = IconData,
+                    WindowCreated = SimplyShareTheme.TitleBar,
                 },
-                Renderer = new DuxelRendererOptions
-                {
-                    Profile = DuxelPerformanceProfile.Display,
-                    MsaaSamples = 0,
-                    FontLinearSampling = false,
-                },
-                Font = new DuxelFontOptions
-                {
-                    FontSize = 14,
-                    FastStartup = false,
-                    StartupGlyphs = SimplyShareGlyphCatalog.All,
-                },
+                Renderer = SimplyShareTheme.CompactRenderer,
+                Font = SimplyShareTheme.CompactFont,
                 Frame = new DuxelFrameOptions
                 {
                     EnableIdleFrameSkip = true,
-                    LineHeightScale = 1.1f,
+                    LineHeightScale = 1.2f,
                 },
                 Screen = new SimplyShareSettingsScreen(dialogDraft, TrySaveSettingsDialog),
             }, ownerWindowHandle);
@@ -354,83 +588,57 @@ internal sealed class SimplyShareController
             return;
         }
 
-        var sessionState = GetOrCreateSession(device);
-        ChatWindowState? chatWindowState = null;
+        var chatWindowState = GetOrCreateSession(device);
+        chatWindowState.EnsureConnected();
+        _unread.Remove(deviceId);
+        Action? refresh = null;
         NativeWindowHook? windowHook = null;
         nint chatWindowHandle = nint.Zero;
 
         var chatWindow = DuxelWindowsApp.ShowModeless(session => new DuxelAppOptions
         {
+            Design = SimplyShareTheme.Design,
             Window = new DuxelWindowOptions
             {
                 Title = $"{device.Nickname} ({device.IpAddress})",
+                VSync = false,
                 Width = 450,
                 Height = 600,
                 MinWidth = 450,
                 MinHeight = 600,
                 Resizable = true,
                 ShowMinimizeButton = true,
-                ShowMaximizeButton = false,
+                ShowMaximizeButton = true,
                 CenterOnScreen = true,
                 IconData = IconData,
                 WindowCreated = windowHandle =>
                 {
+                    SimplyShareTheme.TitleBar(windowHandle);
                     chatWindowHandle = windowHandle;
-                    windowHook = new NativeWindowHook(
-                        windowHandle,
-                        paths => chatWindowState?.BeginSendFiles(paths),
-                        closeRequested: () => chatWindowState?.BeginCloseFromWindow(windowHook));
+                    windowHook = new NativeWindowHook(windowHandle, paths => EnqueueUi(() => SendFiles(chatWindowState, paths)));
+                    refresh = session.RequestFrame;
+                    chatWindowState.ChatRefresh += refresh;
                 },
             },
-            Renderer = new DuxelRendererOptions
-            {
-                Profile = DuxelPerformanceProfile.Display,
-                MsaaSamples = 0,
-                FontLinearSampling = false,
-            },
-            Font = new DuxelFontOptions
-            {
-                FontSize = 16,
-                FastStartup = true,
-                StartupGlyphs = SimplyShareGlyphCatalog.All,
-            },
+            Renderer = SimplyShareTheme.CompactRenderer,
+            Font = SimplyShareTheme.CompactFont,
             Frame = new DuxelFrameOptions
             {
                 EnableIdleFrameSkip = true,
                 LineHeightScale = 1.2f,
             },
-            Screen = new SimplyShareChatScreen(
-                chatWindowState = new ChatWindowState(
-                    device,
-                    _transferService,
-                    _settingsService,
-                    _clipboardService,
-                    session.RequestFrame,
-                    session.Exit,
-                    active => QueueRemoteUiInterferenceChange(deviceId, active),
-                    UpdateRemoteCursorOverlayState,
-                    UpdateRemoteCursorOverlayPosition,
-                    sessionState.Messages),
-                text => OpenTextViewerWindow(text, chatWindowHandle)),
+            Screen = new SimplyShareChatScreen(chatWindowState, text => OpenTextViewerWindow(text, chatWindowHandle), () => chatWindowHandle),
         }, () =>
         {
             windowHook?.Dispose();
-            if (_chatWindowStates.Remove(deviceId, out var state))
+            chatWindowState.ChatRefresh -= refresh;
+            EnqueueUi(() =>
             {
-                state.Dispose();
-            }
-
-            _chatWindows.Remove(deviceId);
-            _remoteUiInterferenceDeviceIds.Remove(deviceId);
-            _autoMinimizedChatDeviceIds.Remove(deviceId);
-            UpdateMainWindowRemoteInterference();
-            DuxelApp.RequestFrame();
+                if (_chatWindows.TryGetValue(deviceId, out var current) && current.WindowHandle == chatWindowHandle)
+                    _chatWindows.Remove(deviceId);
+                _autoHiddenChatDeviceIds.Remove(deviceId);
+            });
         });
-
-        if (chatWindowState is not null)
-        {
-            _chatWindowStates[deviceId] = chatWindowState;
-        }
 
         _chatWindows[deviceId] = chatWindow;
         StatusMessage = $"{device.Nickname} 채팅 창을 열었습니다.";
@@ -473,20 +681,19 @@ internal sealed class SimplyShareController
             _remoteUiInterferenceDeviceIds.Add(deviceId);
 
             if (_chatWindows.TryGetValue(deviceId, out var chatWindow) &&
-                NativeWindowHook.MinimizeIfNeeded(chatWindow.WindowHandle))
+                NativeWindowHook.HideIfVisible(chatWindow.WindowHandle))
             {
-                _autoMinimizedChatDeviceIds.Add(deviceId);
+                _autoHiddenChatDeviceIds.Add(deviceId);
             }
         }
         else
         {
             _remoteUiInterferenceDeviceIds.Remove(deviceId);
 
-            if (_autoMinimizedChatDeviceIds.Remove(deviceId) &&
-                _chatWindows.TryGetValue(deviceId, out var chatWindow) &&
-                NativeWindowHook.IsMinimized(chatWindow.WindowHandle))
+            if (_autoHiddenChatDeviceIds.Remove(deviceId) &&
+                _chatWindows.TryGetValue(deviceId, out var chatWindow))
             {
-                chatWindow.Restore();
+                NativeWindowHook.ShowWithoutActivation(chatWindow.WindowHandle);
             }
         }
 
@@ -499,18 +706,14 @@ internal sealed class SimplyShareController
 
         if (_remoteUiInterferenceDeviceIds.Count > 0)
         {
-            if (NativeWindowHook.MinimizeIfNeeded(mainWindowHandle))
-            {
-                _autoMinimizedMainWindow = true;
-            }
-
+            if (NativeWindowHook.HideIfVisible(mainWindowHandle)) _autoHiddenMainWindow = true;
             return;
         }
 
-        if (_autoMinimizedMainWindow && NativeWindowHook.IsMinimized(mainWindowHandle))
+        if (_autoHiddenMainWindow)
         {
-            _autoMinimizedMainWindow = false;
-            DuxelWindowsApp.RestoreWindow(mainWindowHandle);
+            _autoHiddenMainWindow = false;
+            NativeWindowHook.ShowWithoutActivation(mainWindowHandle);
         }
     }
 
@@ -519,112 +722,6 @@ internal sealed class SimplyShareController
 
     public void BeginCompleteSetup()
         => _ = CompleteSetupAsync();
-
-    public void BeginSendSelectedText()
-    {
-        if (SelectedSession is not { } session)
-        {
-            StatusMessage = "선택된 장치가 없습니다.";
-            return;
-        }
-
-        var text = session.DraftText.Trim();
-        if (text.Length is 0)
-        {
-            StatusMessage = "전송할 텍스트를 입력해 주세요.";
-            return;
-        }
-
-        if (TryGetSelectedDevice(out var device) is false)
-        {
-            StatusMessage = "선택 장치 정보를 찾지 못했습니다.";
-            return;
-        }
-
-        var message = new ChatMessage
-        {
-            Type = ChatMessageType.Text,
-            Direction = ChatDirection.Sent,
-            Text = text,
-            Status = ChatMessageStatus.Sending,
-            Progress = 0,
-        };
-
-        session.Messages.Add(message);
-        session.DraftText = string.Empty;
-        StatusMessage = $"{device.Nickname}에게 텍스트 전송 중...";
-        _ = SendTextCoreAsync(device, text, message);
-    }
-
-    public void BeginSendClipboardText()
-    {
-        var text = ClipboardText?.Trim();
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            StatusMessage = "클립보드에 전송할 텍스트가 없습니다.";
-            return;
-        }
-
-        if (SelectedSession is null)
-        {
-            StatusMessage = "클립보드를 보낼 장치를 먼저 선택해 주세요.";
-            return;
-        }
-
-        SelectedSession.DraftText = text;
-        BeginSendSelectedText();
-    }
-
-    public void BeginSendSelectedFiles()
-    {
-        if (SelectedSession is not { } session)
-        {
-            StatusMessage = "선택된 장치가 없습니다.";
-            return;
-        }
-
-        var paths = session.DraftPaths
-            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        BeginSendSelectedFiles(paths);
-    }
-
-    public void BeginSendSelectedFiles(IReadOnlyList<string> paths)
-    {
-        if (SelectedSession is null)
-        {
-            StatusMessage = "선택된 장치가 없습니다.";
-            return;
-        }
-
-        if (paths.Count is 0)
-        {
-            StatusMessage = "보낼 파일 경로를 줄바꿈으로 입력하세요.";
-            return;
-        }
-
-        if (TryGetSelectedDevice(out var device) is false)
-        {
-            StatusMessage = "선택 장치 정보를 찾지 못했습니다.";
-            return;
-        }
-
-        var message = new ChatMessage
-        {
-            Type = ChatMessageType.System,
-            Direction = ChatDirection.Sent,
-            Text = $"파일 전송 요청: {paths.Count}개",
-            Status = ChatMessageStatus.Sending,
-            Progress = 0,
-        };
-
-        SelectedSession.Messages.Add(message);
-        SelectedSession.DraftPaths = string.Empty;
-        StatusMessage = $"{device.Nickname}에게 파일 전송 중...";
-        _ = SendFilesCoreAsync(device, paths, message);
-    }
 
     private async Task SaveSettingsAsync(CancellationToken cancellationToken = default)
     {
@@ -642,14 +739,9 @@ internal sealed class SimplyShareController
 
     private async Task CompleteSetupAsync(CancellationToken cancellationToken = default)
     {
-        if (SetupDraft.Nickname.Trim().Length is 0)
-        {
-            StatusMessage = "닉네임을 입력해 주세요.";
-            return;
-        }
-
         try
         {
+            string name = ValidateDeviceName(SetupDraft.Nickname);
             var networkRanges = SetupDraft.NetworkRangesText
                 .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (networkRanges.FirstOrDefault(static range => !NetworkRangeFilter.IsValidPattern(range)) is { } invalidRange)
@@ -657,19 +749,32 @@ internal sealed class SimplyShareController
                 throw new InvalidOperationException($"올바르지 않은 네트워크 대역입니다: {invalidRange}");
             }
 
-            Settings.Nickname = SetupDraft.Nickname.Trim();
-            if (networkRanges.Length > 0)
-            {
-                Settings.NetworkRanges = [.. networkRanges];
-            }
-            Settings.IsSetupCompleted = true;
-
             Directory.CreateDirectory(Settings.DownloadPath);
-            await _settingsService.SaveAsync(cancellationToken);
+            var previous = (Settings.Nickname, Settings.NetworkRanges, Settings.IsSetupCompleted);
+            Settings.Nickname = name;
+            Settings.NetworkRanges = [.. networkRanges];
+            Settings.IsSetupCompleted = true;
+            try { await _settingsService.SaveAsync(cancellationToken); }
+            catch
+            {
+                (Settings.Nickname, Settings.NetworkRanges, Settings.IsSetupCompleted) = previous;
+                throw;
+            }
             LoadDraftsFromSettings();
             RefreshLocalIpAddress();
-            await StartRuntimeServicesAsync(cancellationToken);
-            StatusMessage = "초기 설정 완료. 같은 네트워크의 장치를 검색 중...";
+            try
+            {
+                await StartRuntimeServicesAsync(cancellationToken);
+                StatusMessage = "주변 기기를 찾고 있습니다.";
+            }
+            catch (Exception e) when (e is System.Net.Quic.QuicException or SocketException or PlatformNotSupportedException)
+            {
+                // The user needs access to the main settings to choose an available port.
+                AppLogger.Log(nameof(SimplyShareController), e.Message);
+                StatusMessage = e is PlatformNotSupportedException
+                    ? "QUIC를 사용할 수 없습니다. Windows와 msquic.dll을 확인해 주세요."
+                    : "설정에서 포트를 바꾼 뒤 앱을 다시 실행해 주세요.";
+            }
         }
         catch (Exception ex)
         {
@@ -679,85 +784,26 @@ internal sealed class SimplyShareController
         }
     }
 
-    private async Task SendTextCoreAsync(DeviceInfo device, string text, ChatMessage message)
-    {
-        try
-        {
-            await _transferService.SendTextAsync(device, text);
-            EnqueueUi(() =>
-            {
-                message.Status = ChatMessageStatus.Completed;
-                message.Progress = 1;
-                StatusMessage = $"{device.Nickname}에게 텍스트 전송 완료";
-            });
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Log(nameof(SimplyShareController), $"텍스트 전송 실패: {ex}");
-            EnqueueUi(() =>
-            {
-                message.Status = ChatMessageStatus.Failed;
-                LastError = ex.Message;
-                StatusMessage = $"텍스트 전송 실패: {ex.Message}";
-            });
-        }
-    }
-
-    private async Task SendFilesCoreAsync(DeviceInfo device, IReadOnlyList<string> paths, ChatMessage message)
-    {
-        try
-        {
-            await _transferService.SendFilesAsync(device, paths);
-            EnqueueUi(() =>
-            {
-                message.Status = ChatMessageStatus.Completed;
-                message.Progress = 1;
-
-                if (_chatSessions.TryGetValue(device.DeviceId, out var session))
-                {
-                    foreach (var path in paths)
-                    {
-                        if (!File.Exists(path))
-                        {
-                            continue;
-                        }
-
-                        session.Messages.Add(new ChatMessage
-                        {
-                            Type = ChatMessageType.File,
-                            Direction = ChatDirection.Sent,
-                            FileName = Path.GetFileName(path),
-                            FileSize = new FileInfo(path).Length,
-                            FilePath = path,
-                        });
-                    }
-                }
-
-                StatusMessage = $"{device.Nickname}에게 파일 전송 완료";
-            });
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Log(nameof(SimplyShareController), $"파일 전송 실패: {ex}");
-            EnqueueUi(() =>
-            {
-                message.Status = ChatMessageStatus.Failed;
-                LastError = ex.Message;
-                StatusMessage = $"파일 전송 실패: {ex.Message}";
-            });
-        }
-    }
-
-    private void HandleDevicesChanged(IReadOnlyList<DeviceInfo> devices)
+    internal void HandleDevicesChanged(IReadOnlyList<DeviceInfo> devices)
         => EnqueueUi(() =>
         {
+            var previousCount = _devices.Count;
             _devices.Clear();
-            _devices.AddRange(devices);
+            foreach (var device in devices)
+            {
+                var connected = Session(device.DeviceId);
+                connected?.UpdateDevice(device);
+                _devices.Add(connected?.TargetDevice ?? device);
+            }
+            // A manually connected peer need not be reachable by broadcast.
+            foreach (var state in _sessions.Values)
+                if (state.IsChatConnected && !_devices.Any(d => d.DeviceId == state.TargetDevice.DeviceId))
+                    _devices.Add(state.TargetDevice with { IsOnline = true });
 
             if (_devices.Count is 0)
             {
                 SelectedDeviceId = null;
-                StatusMessage = "같은 네트워크의 장치를 검색 중...";
+                if (previousCount != 0) StatusMessage = "주변 기기를 찾고 있습니다.";
             }
             else
             {
@@ -766,103 +812,108 @@ internal sealed class SimplyShareController
                     SelectedDeviceId = null;
                 }
 
-                StatusMessage = $"온라인 장치 {_devices.Count}대";
+                if (previousCount != _devices.Count) StatusMessage = $"온라인 기기 {_devices.Count}대";
             }
 
             RefreshLocalIpAddress();
         });
 
+    internal void ConfirmStartup()
+    {
+        if (StartupArguments.Length == 0 || _runtimeStarted == 0) return;
+        var arguments = StartupArguments;
+        StartupArguments = [];
+        if (AutoUpdater.ConfirmStartup(arguments)) StatusMessage = LastError = "업데이트에 실패해 이전 버전으로 복구했습니다.";
+    }
+
     private void HandleUpdateAvailable(DeviceInfo device)
     {
-        if (Interlocked.CompareExchange(ref _isUpdating, 1, 0) != 0)
+        if (_lifetime.IsCancellationRequested || !AppVersion.IsNewerThan(device.Version)
+            || Environment.TickCount64 < Volatile.Read(ref _retryUpdateAfter)
+            || Interlocked.CompareExchange(ref _isUpdating, 1, 0) != 0) return;
+        _updateDownload = DownloadUpdateAsync(device, _lifetime.Token);
+    }
+
+    private async Task DownloadUpdateAsync(DeviceInfo device, CancellationToken token)
+    {
+        try
         {
-            return;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+            var folder = await _transferService.RequestUpdateAsync(device, timeout.Token);
+            if (folder == null) throw new InvalidDataException("상대 기기에 서명된 배포본이 없습니다.");
+            NotifyUpdateReady(folder,device.Version);
+            EnqueueUi(() =>
+            {
+                NativeTrayNotification.Show(Interlocked.CompareExchange(ref _mainWindowHandle, nint.Zero, nint.Zero),
+                    "SimplyShare 업데이트", "메인 창에서 새 버전을 확인하고 재시작할 수 있습니다.");
+            });
         }
-
-        _ = Task.Run(async () =>
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            try
-            {
-                EnqueueUi(() =>
-                {
-                    LastError = null;
-                    StatusMessage = $"새 버전({device.Version}) 감지: {device.Nickname}에서 업데이트 다운로드 시작";
-                    NativeTrayNotification.Show(
-                        Interlocked.CompareExchange(ref _mainWindowHandle, nint.Zero, nint.Zero),
-                        "SimplyShare 업데이트",
-                        StatusMessage);
-                });
+            AppLogger.Log(nameof(SimplyShareController), $"업데이트 중단: {ex.Message}");
+            EnqueueUi(() => StatusMessage = LastError = "새 버전을 확인하지 못했습니다. 현재 버전을 계속 사용합니다.");
+            Volatile.Write(ref _retryUpdateAfter, Environment.TickCount64 + (long)TimeSpan.FromMinutes(5).TotalMilliseconds);
+            Volatile.Write(ref _isUpdating, 0);
+        }
+    }
 
-                var newExePath = await _transferService.RequestUpdateAsync(device);
-                if (string.IsNullOrWhiteSpace(newExePath))
-                {
-                    EnqueueUi(() => StatusMessage = $"업데이트 다운로드 실패 또는 거부됨: {device.Nickname}" );
-                    return;
-                }
-
-                EnqueueUi(() =>
-                {
-                    StatusMessage = "업데이트 다운로드 완료: 재시작 준비 중...";
-                    NativeTrayNotification.Show(
-                        Interlocked.CompareExchange(ref _mainWindowHandle, nint.Zero, nint.Zero),
-                        "SimplyShare 업데이트",
-                        StatusMessage);
-                });
-                await Task.Delay(1000).ConfigureAwait(false);
-
-                if (!AutoUpdater.ApplyUpdate(newExePath))
-                {
-                    EnqueueUi(() =>
-                    {
-                        LastError = "업데이트 적용에 실패했습니다. 로그를 확인해 주세요.";
-                        StatusMessage = LastError;
-                    });
-                    return;
-                }
-
-                EnqueueUi(() => StatusMessage = "업데이트 적용 시작: 앱 종료 중..." );
-                await Task.Delay(250).ConfigureAwait(false);
-
-                DuxelApp.Exit();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Log(nameof(SimplyShareController), $"스마트 업데이트 처리 실패: {ex}");
-                EnqueueUi(() =>
-                {
-                    LastError = $"업데이트 처리 중 오류가 발생했습니다: {ex.Message}";
-                    StatusMessage = LastError;
-                });
-            }
-            finally
-            {
-                if (!DuxelApp.IsExitRequested)
-                {
-                    Interlocked.Exchange(ref _isUpdating, 0);
-                }
-            }
+    internal void NotifyUpdateReady(string folder, string version)
+    {
+        PendingUpdate = new(folder, version);
+        EnqueueUi(() =>
+        {
+            ShowUpdate = !Quick.Visible;
+            StatusMessage = $"v{version} 배포 서명을 확인했습니다.";
         });
     }
 
-    private async Task<bool> HandleTransferRequestedAsync(TransferRequest request)
+    internal void RestartForUpdate()
     {
-        if (Settings.PairedDeviceIds.Contains(request.SenderDeviceId, StringComparer.Ordinal))
-        {
-            return true;
-        }
-
-        await _transferPromptLock.WaitAsync();
+        if (PendingUpdate is not { } pending || !CanRestart || !ShowUpdate) return;
         try
         {
+            AutoUpdater.Prepare(pending.Folder, pending.Version);
+            _restart = pending;
+            PendingUpdate = null;
+            ExitApplication();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Log(nameof(SimplyShareController), $"업데이트 준비 실패: {ex}");
+            StatusMessage = LastError = "업데이트를 시작하지 못했습니다. 설치 폴더와 배포 파일을 확인해 주세요.";
+            AutoUpdater.Discard(pending.Folder);
+            PendingUpdate = null;
+            ShowUpdate = false;
+            Volatile.Write(ref _retryUpdateAfter, Environment.TickCount64 + (long)TimeSpan.FromMinutes(5).TotalMilliseconds);
+            Volatile.Write(ref _isUpdating, 0);
+        }
+    }
+
+    internal bool FileTransferApproved(TransferRequest request) =>
+        request.Type is TransferType.File or TransferType.Files && QuicTransport.ValidPin(request.CertificateHash)
+        && _filePermissions.TryGetValue(request.SenderDeviceId, out var approved) && approved == request.CertificateHash;
+
+    internal void GrantFilePermission(TransferRequest request) => _filePermissions[request.SenderDeviceId] = request.CertificateHash;
+
+    private async Task<bool> HandleTransferRequestedAsync(TransferRequest request)
+    {
+        await _transferPromptLock.WaitAsync(_lifetime.Token);
+        try
+        {
+            if (FileTransferApproved(request)) return true;
             RestoreMainWindow();
             var ownerWindowHandle = Interlocked.CompareExchange(ref _mainWindowHandle, nint.Zero, nint.Zero);
             NativeTrayNotification.Show(
                 ownerWindowHandle,
-                $"{request.SenderNickname}님의 파일 전송 요청",
-                $"파일 {request.Files.Count}개 ({FormatFileSize(request.TotalSize)})");
+                $"{request.SenderNickname}님의 전송 요청",
+                request.Type == TransferType.Text ? "텍스트 수신 요청" : $"파일 및 폴더 {request.Files.Count}개 ({SimplyShareTheme.FormatFileSize(request.TotalSize)})");
             var accepted = false;
+            bool remember = false;
             await DuxelWindowsApp.ShowModalAsync(closeRequested => new DuxelAppOptions
             {
+                Design = SimplyShareTheme.Design,
                 Window = new DuxelWindowOptions
                 {
                     Title = "전송 요청",
@@ -877,26 +928,19 @@ internal sealed class SimplyShareController
                     CenterOnOwner = ownerWindowHandle != nint.Zero,
                     OwnerWindowHandle = ownerWindowHandle,
                     IconData = IconData,
+                    WindowCreated = SimplyShareTheme.TitleBar,
                 },
-                Renderer = new DuxelRendererOptions { Profile = DuxelPerformanceProfile.Display },
-                Font = new DuxelFontOptions
-                {
-                    FontSize = 14,
-                    FastStartup = false,
-                    StartupGlyphs = SimplyShareGlyphCatalog.All,
-                },
-                Screen = new SimplyShareTransferRequestScreen(request, value =>
+                Renderer = SimplyShareTheme.CompactRenderer,
+                Font = SimplyShareTheme.CompactFont,
+                Screen = new SimplyShareTransferRequestScreen(request, (value, allowMore) =>
                 {
                     accepted = value;
+                    remember = allowMore;
                     closeRequested();
                 }),
             }, ownerWindowHandle);
 
-            if (accepted && !Settings.PairedDeviceIds.Contains(request.SenderDeviceId, StringComparer.Ordinal))
-            {
-                Settings.PairedDeviceIds.Add(request.SenderDeviceId);
-                await _settingsService.SaveAsync();
-            }
+            if (accepted && remember) GrantFilePermission(request);
 
             EnqueueUi(() => StatusMessage = accepted
                 ? $"{request.SenderNickname}의 전송 요청을 수락했습니다."
@@ -917,6 +961,7 @@ internal sealed class SimplyShareController
             {
                 TransferStatus.Completed => $"{progress.PeerNickname} 전송 완료",
                 TransferStatus.Failed => $"{progress.PeerNickname} 전송 실패",
+                TransferStatus.Cancelled => $"{progress.PeerNickname} 전송 취소",
                 TransferStatus.Rejected => $"{progress.PeerNickname} 전송 거부",
                 _ => $"{progress.PeerNickname} 전송 {progress.Progress:P0}",
             };
@@ -934,20 +979,11 @@ internal sealed class SimplyShareController
                 Text = text,
             };
 
-            session.Messages.Add(message);
-
-            if (_chatWindowStates.TryGetValue(device.DeviceId, out var chatWindowState))
-            {
-                chatWindowState.AddReceivedMessage(message);
-            }
-            else
-            {
-                OpenChatWindow(device.DeviceId);
-            }
-
-            ClipboardText = text;
-            _clipboardService.SetText(text);
-            StatusMessage = $"{senderNickname}에게서 텍스트를 받았습니다.";
+            session.AddReceivedMessage(message);
+            NoteMessage(device);
+            StatusMessage = _clipboardService.SetText(text)
+                ? $"{senderNickname}에게서 텍스트를 받았습니다."
+                : "클립보드에 복사할 수 없습니다. 채팅에서 확인해 주세요.";
         });
 
     private void HandleFilesReceived(string senderNickname, string senderDeviceId, IReadOnlyList<string> filePaths)
@@ -955,7 +991,6 @@ internal sealed class SimplyShareController
         {
             var device = FindDevice(senderDeviceId, senderNickname);
             var session = GetOrCreateSession(device);
-            var receivedMessages = new List<ChatMessage>(filePaths.Count);
 
             foreach (var filePath in filePaths)
             {
@@ -968,27 +1003,14 @@ internal sealed class SimplyShareController
                     FilePath = filePath,
                 };
 
-                session.Messages.Add(message);
-                receivedMessages.Add(message);
+                session.AddReceivedMessage(message);
             }
 
-            if (_chatWindowStates.TryGetValue(device.DeviceId, out var chatWindowState))
-            {
-                foreach (var message in receivedMessages)
-                {
-                    chatWindowState.AddReceivedMessage(message);
-                }
-            }
-            else
-            {
-                OpenChatWindow(device.DeviceId);
-            }
-
-            StatusMessage = $"{senderNickname}에게서 파일 {filePaths.Count}개를 받았습니다.";
+            StatusMessage = $"{senderNickname}에서 파일 {filePaths.Count}개를 받았습니다.";
             NativeTrayNotification.Show(
                 Interlocked.CompareExchange(ref _mainWindowHandle, nint.Zero, nint.Zero),
                 "SimplyShare",
-                $"{senderNickname}님과의 수신이 완료되었습니다.");
+                $"{senderNickname}에서 파일 {filePaths.Count}개를 받았습니다.");
         });
 
     private void HandlePeerConnected(DeviceInfo device)
@@ -998,20 +1020,15 @@ internal sealed class SimplyShareController
         => EnqueueUi(() =>
         {
             var device = FindDevice(chatConnection.PeerDeviceId, chatConnection.PeerNickname);
-            OpenChatWindow(device.DeviceId);
-
-            if (_chatWindowStates.TryGetValue(device.DeviceId, out var chatWindowState))
-            {
-                chatWindowState.AttachIncomingConnection(chatConnection, isInitiator: false);
-            }
-            else
-            {
-                chatConnection.Dispose();
-            }
+            AttachPeer(device, chatConnection, isInitiator: false);
         });
 
-    private void HandleClipboardTextChanged(string text)
-        => EnqueueUi(() => ClipboardText = text);
+    internal void AttachPeer(DeviceInfo device, ChatConnection chat, bool isInitiator)
+    {
+        if (!_devices.Any(d => d.DeviceId == device.DeviceId)) _devices.Add(device);
+        if (isInitiator || SelectedDeviceId == null) SelectedDeviceId = device.DeviceId;
+        GetOrCreateSession(device).AttachIncomingConnection(chat, isInitiator);
+    }
 
     private void LoadDraftsFromSettings()
     {
@@ -1029,24 +1046,103 @@ internal sealed class SimplyShareController
 
     private void RefreshLocalIpAddress()
     {
-        LocalIpAddress = TryGetLocalIpv4(Settings.NetworkRanges) ?? "감지 실패";
+        LocalIpAddress = _localAddress(Settings.NetworkRanges) ?? "네트워크 확인 필요";
     }
 
-    private ChatSessionState GetOrCreateSession(DeviceInfo device)
+    private DeviceSession GetOrCreateSession(DeviceInfo device)
     {
-        if (_chatSessions.TryGetValue(device.DeviceId, out var session))
+        if (_sessions.TryGetValue(device.DeviceId, out var peer))
         {
-            session.DeviceNickname = device.Nickname;
-            return session;
+            peer.UpdateDevice(device);
+            return peer;
         }
 
-        session = new ChatSessionState
+        var id = device.DeviceId;
+        peer = new DeviceSession(device, _transferService, _settingsService, _clipboardService,
+            DuxelApp.RequestFrame, active => QueueRemoteUiInterferenceChange(id, active),
+            UpdateRemoteCursorOverlayState, UpdateRemoteCursorOverlayPosition);
+        peer.FileStatus += message => EnqueueUi(() => StatusMessage = message);
+        peer.MessageReceived += () => EnqueueUi(() => NoteMessage(peer.TargetDevice));
+        peer.ScreenChanged += () => EnqueueUi(() => UpdateScreen(peer));
+        _sessions.Add(id, peer);
+        return peer;
+    }
+
+    private void NoteMessage(DeviceInfo device)
+    {
+        if (ChatIsOpen(device.DeviceId)) return;
+        _unread.Add(device.DeviceId);
+        StatusMessage = $"{device.Nickname}님의 새 메시지가 있습니다.";
+        if (_mainWindowHandle != 0) NativeTrayNotification.Show(_mainWindowHandle, "SimplyShare", StatusMessage);
+    }
+
+    private void UpdateScreen(DeviceSession peer)
+    {
+        var id = peer.TargetDevice.DeviceId;
+        var state = peer.Screen?.State;
+        if (state?.Requested == true)
         {
-            DeviceId = device.DeviceId,
-            DeviceNickname = device.Nickname,
-        };
-        _chatSessions[device.DeviceId] = session;
-        return session;
+            if (_incomingRequests.Add(id))
+            {
+                StatusMessage = $"{peer.TargetDevice.Nickname}님이 화면 공유를 요청했습니다.";
+                RestoreMainWindow();
+                if (_mainWindowHandle != 0) NativeTrayNotification.Show(_mainWindowHandle, "SimplyShare", StatusMessage);
+            }
+        }
+        else _incomingRequests.Remove(id);
+        if (state?.Remote != null)
+        {
+            if (_viewWhenReady.Remove(id)) OpenViewer(peer);
+        }
+        else if (state?.Waiting != true) _viewWhenReady.Remove(id);
+    }
+
+    internal void RequestScreen(DeviceSession peer)
+    {
+        var id = peer.TargetDevice.DeviceId;
+        if (peer.Screen == null) return;
+        peer.Screen.ToggleRequest();
+        if (peer.Screen.State.Waiting) _viewWhenReady.Add(id);
+        else _viewWhenReady.Remove(id);
+    }
+
+    internal void OpenViewer(DeviceSession peer)
+    {
+        var id = peer.TargetDevice.DeviceId;
+        if (_viewers.TryGetValue(id, out var current) && !current.IsClosed)
+        {
+            current.Restore();
+            return;
+        }
+        var view = new ScreenPanel(peer);
+        var viewer = DuxelWindowsApp.ShowModeless(session =>
+        {
+            view.Bind(session.RequestFrame, session.Exit);
+            return new DuxelAppOptions
+            {
+                Design = SimplyShareTheme.Design,
+                Window = new()
+                {
+                    Title = $"{peer.TargetDevice.Nickname} · 화면 보기", VSync = false,
+                    Width = 1040, Height = 660, MinWidth = 450, MinHeight = 280,
+                    Resizable = true, ShowMinimizeButton = true, ShowMaximizeButton = true,
+                    CenterOnScreen = true, IconData = IconData, WindowCreated = view.Attach
+                },
+                Renderer = SimplyShareTheme.ViewerRenderer,
+                Font = SimplyShareTheme.CompactFont,
+                Frame = new() { EnableIdleFrameSkip = true, LineHeightScale = 1.2f },
+                Screen = view
+            };
+        }, () =>
+        {
+            view.Dispose();
+            EnqueueUi(() =>
+            {
+                if (_viewers.TryGetValue(id, out var closed) && closed.IsClosed) _viewers.Remove(id);
+                if (_viewers.Count == 0) _ = ReleaseIdleBuffersAsync(_lifetime.Token);
+            });
+        });
+        _viewers[id] = viewer;
     }
 
     private DeviceInfo FindDevice(string senderDeviceId, string senderNickname)
@@ -1061,7 +1157,7 @@ internal sealed class SimplyShareController
             DeviceId = senderDeviceId,
             Nickname = senderNickname,
             IpAddress = "unknown",
-            Port = Settings.TransferPort,
+            Port = Settings.AdvertisedPort,
             IsOnline = true,
         };
 
@@ -1069,36 +1165,19 @@ internal sealed class SimplyShareController
         return inferredDevice;
     }
 
-    private bool TryGetSelectedDevice(out DeviceInfo device)
+    private static string ValidateDeviceName(string value)
     {
-        if (SelectedDeviceId is not null && _devices.FirstOrDefault(candidate => candidate.DeviceId == SelectedDeviceId) is { } selected)
-        {
-            device = selected;
-            return true;
-        }
-
-        device = null!;
-        return false;
+        string name = value.Trim();
+        if (name.Length == 0) throw new InvalidOperationException("기기 이름을 입력해 주세요.");
+        if (name.Length > 128 || name.Any(char.IsControl))
+            throw new InvalidOperationException("기기 이름은 한 줄에 128자까지 입력할 수 있습니다.");
+        return name;
     }
 
     private static string NormalizePath(string path)
         => string.IsNullOrWhiteSpace(path)
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "SimplyShare")
             : Path.GetFullPath(Environment.ExpandEnvironmentVariables(path.Trim()));
-
-    private static string FormatFileSize(long bytes)
-    {
-        string[] units = ["B", "KB", "MB", "GB", "TB"];
-        var size = (double)bytes;
-        var unit = 0;
-        while (size >= 1024d && unit < units.Length - 1)
-        {
-            size /= 1024d;
-            unit++;
-        }
-
-        return $"{size:F1} {units[unit]}";
-    }
 
     private static SettingsDraft CloneSettingsDraft(SettingsDraft source)
         => new()
@@ -1111,7 +1190,7 @@ internal sealed class SimplyShareController
             NetworkRangesText = source.NetworkRangesText,
         };
 
-    private string? TrySaveSettingsDialog(SettingsDraft dialogDraft)
+    internal string? TrySaveSettingsDialog(SettingsDraft dialogDraft)
     {
         try
         {
@@ -1133,16 +1212,15 @@ internal sealed class SimplyShareController
 
     private async Task SaveSettingsCoreAsync(SettingsDraft sourceDraft, CancellationToken cancellationToken, bool reloadDraftsOnSuccess)
     {
-        var nickname = sourceDraft.Nickname.Trim();
-        if (nickname.Length is 0)
-        {
-            throw new InvalidOperationException("닉네임을 입력해 주세요.");
-        }
+        string nickname = ValidateDeviceName(sourceDraft.Nickname);
 
         if (sourceDraft.DiscoveryPort is < 1 or > 65_535 || sourceDraft.TransferPort is < 1 or > 65_535)
         {
             throw new InvalidOperationException("포트는 1부터 65535 사이의 값이어야 합니다.");
         }
+
+        if (sourceDraft.DiscoveryPort == sourceDraft.TransferPort)
+            throw new InvalidOperationException("검색 포트와 QUIC 포트는 서로 다르게 입력해 주세요.");
 
         var networkRanges = sourceDraft.NetworkRangesText
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -1151,15 +1229,23 @@ internal sealed class SimplyShareController
             throw new InvalidOperationException($"올바르지 않은 네트워크 대역입니다: {invalidRange}");
         }
 
+        var downloadPath = NormalizePath(sourceDraft.DownloadPath);
+        Directory.CreateDirectory(downloadPath);
+        var previous = (Settings.Nickname, Settings.DownloadPath, Settings.RunAtStartup, Settings.DiscoveryPort,
+            Settings.TransferPort, Settings.NetworkRanges);
         Settings.Nickname = nickname;
-        Settings.DownloadPath = NormalizePath(sourceDraft.DownloadPath);
+        Settings.DownloadPath = downloadPath;
         Settings.RunAtStartup = sourceDraft.RunAtStartup;
         Settings.DiscoveryPort = sourceDraft.DiscoveryPort;
         Settings.TransferPort = sourceDraft.TransferPort;
         Settings.NetworkRanges = [.. networkRanges];
-
-        Directory.CreateDirectory(Settings.DownloadPath);
-        await _settingsService.SaveAsync(cancellationToken);
+        try { await _settingsService.SaveAsync(cancellationToken); }
+        catch
+        {
+            (Settings.Nickname, Settings.DownloadPath, Settings.RunAtStartup, Settings.DiscoveryPort,
+                Settings.TransferPort, Settings.NetworkRanges) = previous;
+            throw;
+        }
 
         EnqueueUi(() =>
         {
@@ -1218,6 +1304,7 @@ internal sealed class SimplyShareController
         {
             await DuxelWindowsApp.ShowModalAsync(closeRequested => new DuxelAppOptions
             {
+                Design = SimplyShareTheme.Design,
                 Window = new DuxelWindowOptions
                 {
                     Title = "텍스트 보기",
@@ -1232,23 +1319,14 @@ internal sealed class SimplyShareController
                     CenterOnOwner = ownerWindowHandle != nint.Zero,
                     OwnerWindowHandle = ownerWindowHandle,
                     IconData = IconData,
+                    WindowCreated = SimplyShareTheme.TitleBar,
                 },
-                Renderer = new DuxelRendererOptions
-                {
-                    Profile = DuxelPerformanceProfile.Display,
-                    MsaaSamples = 0,
-                    FontLinearSampling = false,
-                },
-                Font = new DuxelFontOptions
-                {
-                    FontSize = 14,
-                    FastStartup = false,
-                    StartupGlyphs = SimplyShareGlyphCatalog.All,
-                },
+                Renderer = SimplyShareTheme.CompactRenderer,
+                Font = SimplyShareTheme.CompactFont,
                 Frame = new DuxelFrameOptions
                 {
                     EnableIdleFrameSkip = true,
-                    LineHeightScale = 1.1f,
+                    LineHeightScale = 1.2f,
                 },
                 Screen = new SimplyShareTextViewerScreen(text, closeRequested),
             }, ownerWindowHandle);
@@ -1260,15 +1338,6 @@ internal sealed class SimplyShareController
         }
     }
 }
-internal sealed class ChatSessionState
-{
-    public string DeviceId = string.Empty;
-    public string DeviceNickname = string.Empty;
-    public string DraftText = string.Empty;
-    public string DraftPaths = string.Empty;
-    public readonly List<ChatMessage> Messages = [];
-}
-
 internal sealed class SettingsDraft
 {
     public string Nickname = string.Empty;

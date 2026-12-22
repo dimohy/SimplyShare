@@ -1,10 +1,9 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace SimplyShare.AppHost;
 
-internal static class NativeFileDialog
+internal static unsafe partial class NativeFileDialog
 {
     private const int OfnExplorer = 0x00080000;
     private const int OfnFileMustExist = 0x00001000;
@@ -12,65 +11,51 @@ internal static class NativeFileDialog
     private const int OfnAllowMultiSelect = 0x00000200;
     private const int OfnNoChangeDir = 0x00000008;
 
-    public static IReadOnlyList<string> PickFiles(string title)
+    private const int BufferCapacity = 65_536;
+
+    internal static IReadOnlyList<string> PickFiles(string title, nint owner)
     {
-        var buffer = new StringBuilder(65_536);
-        _ = buffer.Append('\0', 65_535);
-        var filter = "모든 파일\0*.*\0\0";
-        var dialog = new OpenFileName
+        // OPENFILENAMEW holds pointers, including an embedded-NUL filter and file list.
+        var buffer = new char[BufferCapacity];
+        fixed (char* file = buffer, caption = title, filter = "모든 파일\0*.*\0\0")
         {
-            StructSize = Marshal.SizeOf<OpenFileName>(),
-            Filter = filter,
-            File = buffer,
-            MaxFile = buffer.Length,
-            FileTitle = new StringBuilder(260),
-            MaxFileTitle = 260,
-            Title = title,
-            Flags = OfnExplorer | OfnFileMustExist | OfnPathMustExist | OfnAllowMultiSelect | OfnNoChangeDir,
-        };
+            var dialog = new OpenFileName
+            {
+                StructSize = sizeof(OpenFileName),
+                Owner = owner,
+                Filter = filter,
+                File = file,
+                MaxFile = buffer.Length,
+                Title = caption,
+                Flags = OfnExplorer | OfnFileMustExist | OfnPathMustExist | OfnAllowMultiSelect | OfnNoChangeDir,
+            };
 
-        if (!GetOpenFileName(ref dialog))
-        {
-            var error = CommDlgExtendedError();
-            return error is 0
-                ? Array.Empty<string>()
-                : throw new Win32Exception((int)error);
+            if (GetOpenFileNameW(&dialog) == 0)
+            {
+                var error = CommDlgExtendedError();
+                return error is 0 ? [] : throw new Win32Exception((int)error);
+            }
         }
-
-        return ParseSelection(dialog.File.ToString());
+        return ParseSelection(buffer);
     }
 
-    private static IReadOnlyList<string> ParseSelection(string rawBuffer)
+    internal static IReadOnlyList<string> ParseSelection(ReadOnlySpan<char> buffer)
     {
-        var parts = rawBuffer
-            .Split('\0', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-        if (parts.Length is 0)
-        {
-            return Array.Empty<string>();
-        }
-
-        if (parts.Length is 1)
-        {
-            return [parts[0]];
-        }
-
-        var directory = parts[0];
+        var end = buffer.IndexOf("\0\0");
+        if (end <= 0) return [];
+        var parts = buffer[..end].ToString().Split('\0');
+        if (parts.Length == 1) return parts;
         var results = new string[parts.Length - 1];
         for (var i = 1; i < parts.Length; i++)
-        {
-            results[i - 1] = Path.Combine(directory, parts[i]);
-        }
-
+            results[i - 1] = Path.Combine(parts[0], parts[i]);
         return results;
     }
 
-    [DllImport("comdlg32.dll", EntryPoint = "GetOpenFileNameW", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetOpenFileName(ref OpenFileName openFileName);
+    [LibraryImport("comdlg32.dll")]
+    private static partial int GetOpenFileNameW(OpenFileName* openFileName);
 
-    [DllImport("comdlg32.dll")]
-    private static extern uint CommDlgExtendedError();
+    [LibraryImport("comdlg32.dll")]
+    private static partial uint CommDlgExtendedError();
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct OpenFileName
@@ -78,23 +63,23 @@ internal static class NativeFileDialog
         public int StructSize;
         public nint Owner;
         public nint Instance;
-        public string Filter;
-        public string? CustomFilter;
+        public char* Filter;
+        public char* CustomFilter;
         public int MaxCustomFilter;
         public int FilterIndex;
-        public StringBuilder File;
+        public char* File;
         public int MaxFile;
-        public StringBuilder FileTitle;
+        public char* FileTitle;
         public int MaxFileTitle;
-        public string? InitialDir;
-        public string? Title;
+        public char* InitialDir;
+        public char* Title;
         public int Flags;
         public short FileOffset;
         public short FileExtension;
-        public string? DefExt;
+        public char* DefExt;
         public nint CustData;
         public nint Hook;
-        public string? TemplateName;
+        public char* TemplateName;
         public nint ReservedPtr;
         public int ReservedInt;
         public int FlagsEx;

@@ -5,6 +5,9 @@ namespace SimplyShare.Models;
 /// </summary>
 public sealed record DeviceInfo
 {
+    /// <summary>현재 실행 중인 장치의 QUIC 인증서 SHA-256 지문</summary>
+    public string CertificateHash { get; init; } = string.Empty;
+
     /// <summary>장치 고유 ID</summary>
     public required string DeviceId { get; init; }
 
@@ -14,7 +17,7 @@ public sealed record DeviceInfo
     /// <summary>IP 주소</summary>
     public required string IpAddress { get; init; }
 
-    /// <summary>TCP 전송 포트</summary>
+    /// <summary>QUIC 전송 포트</summary>
     public required int Port { get; init; }
 
     /// <summary>프로토콜 버전</summary>

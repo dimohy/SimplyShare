@@ -4,6 +4,12 @@ obj/
 out/
 artifacts/
 
+# Local verification receipts include machine-specific paths.
+/docs/local/
+/docs/*-retirement.json
+/docs/*-retirement.json.plan
+/docs/verification-*.json
+
 # Visual Studio
 .vs/
 *.user

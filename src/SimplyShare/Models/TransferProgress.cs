@@ -23,6 +23,9 @@ public sealed record TransferProgress
     /// <summary>전송 상태</summary>
     public TransferStatus Status { get; set; } = TransferStatus.Pending;
 
+    /// <summary>같은 닉네임을 쓰는 장치의 진행률을 구분합니다.</summary>
+    public string? PeerDeviceId { get; init; }
+
     /// <summary>상대방 닉네임</summary>
     public string? PeerNickname { get; init; }
 

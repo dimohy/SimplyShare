@@ -61,5 +61,6 @@ public enum ChatMessageStatus
 {
     Sending,
     Completed,
+    Cancelled,
     Failed
 }

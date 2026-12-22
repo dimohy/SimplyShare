@@ -8,6 +8,9 @@ namespace SimplyShare.Services;
 /// </summary>
 public interface ITransferService
 {
+    /// <summary>파일 수신이나 전송이 진행 중인지 나타냅니다.</summary>
+    bool Transferring { get; }
+
     /// <summary>전송 요청 수신 이벤트 (수락/거부 결정 필요)</summary>
     event Func<TransferRequest, Task<bool>>? TransferRequested;
 
@@ -20,7 +23,7 @@ public interface ITransferService
     /// <summary>파일 수신 완료 이벤트 (발신자 닉네임, 발신자 DeviceId, 파일 경로 목록)</summary>
     event Action<string, string, IReadOnlyList<string>>? FilesReceived;
 
-    /// <summary>TCP 연결로 인한 피어 발견 이벤트 (UDP 단방향 실패 대비)</summary>
+    /// <summary>QUIC 연결로 인한 피어 발견 이벤트 (UDP 단방향 실패 대비)</summary>
     event Action<DeviceInfo>? PeerConnected;
 
     /// <summary>Ping으로 지속 채팅 연결 수립됨 이벤트 (수신 측)</summary>
@@ -39,10 +42,10 @@ public interface ITransferService
     Task SendFilesAsync(DeviceInfo target, IReadOnlyList<string> paths, CancellationToken cancellationToken = default);
 
     /// <summary>앱 업데이트 다운로드 요청</summary>
-    /// <returns>다운로드된 EXE 임시 경로, 실패 시 null</returns>
+    /// <returns>서명을 확인한 업데이트 작업 폴더. 상대가 거부하면 null</returns>
     Task<string?> RequestUpdateAsync(DeviceInfo source, CancellationToken cancellationToken = default);
 
-    /// <summary>TCP Ping 전송 — 상대방에게 자신의 존재를 알림</summary>
+    /// <summary>QUIC Ping 전송 — 상대방에게 자신의 존재를 알림</summary>
     Task SendPingAsync(DeviceInfo target, CancellationToken cancellationToken = default);
 
     /// <summary>대상 장치와 지속 채팅 연결 수립 (클라이언트 측)</summary>
